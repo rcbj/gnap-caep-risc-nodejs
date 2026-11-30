@@ -252,7 +252,9 @@ export function buildEmbeddedPep(
   const pkg = loadIyaPep();
   const fromJson = pkg?.PepConfig?.fromJson ?? pkg?.fromJson;
   const create = pkg?.Pep?.create ?? pkg?.create;
-  if (typeof fromJson !== 'function' || typeof create !== 'function') throw new GnapError('config', MISSING_PACKAGE);
+  if (!pkg || typeof fromJson !== 'function' || typeof create !== 'function') {
+    throw new GnapError('config', MISSING_PACKAGE);
+  }
   const map: Record<string, unknown> = { ...section };
   if (!Object.hasOwn(map, 'signals')) map.signals = signals;
   if (!Object.hasOwn(map, 'tlsCa') && tlsCa?.includes('-----BEGIN')) map.tlsCa = tlsCa;
