@@ -1,5 +1,5 @@
-// The embedded PEP's wiring, without a live iya-sts. The engine's own tests
-// run only when `iya-pep` is installed; everything else is this library.
+// The embedded PEP's wiring, without a live iya-sts. `iya-pep` is a dependency
+// and must load: a run where it does not fails here rather than skipping.
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
@@ -17,7 +17,6 @@ import { SignalsReceiver } from '../src/ssf/receiver.ts';
 import type { Person } from '../src/subject.ts';
 
 const SAME_KEY = 'pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own';
-const MISSING = 'the pep section needs the iya-pep package (github:rcbj/iya-pep-nodejs#develop), and it is not installed';
 const privateKey = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
 const access = { action: 'read', resourceType: 'order', resourceId: '42' };
 
@@ -142,24 +141,18 @@ describe('decideGrant without a PDP', () => {
 describe('a pep section', () => {
   const pkg = loadIyaPep();
 
-  it('needs the iya-pep package', () => {
-    if (pkg) return;
-    const dir = mkdtempSync(join(tmpdir(), 'gnap-pep-'));
-    const key = join(dir, 'pep.pem');
-    writeFileSync(key, privateKey);
-    assert.throws(() => resolveConfig(baseConfig({
-      grantEndpoint: 'https://sts.example/realm/acme/gnap',
-      pep: { name: 'pep-test', assertionKey: 'pep.pem', pdpUrl: 'https://sts.example' },
-    }), dir), (err: unknown) => {
-      assert.ok(err instanceof GnapError);
-      assert.equal(err.code, 'config');
-      assert.equal(err.message, MISSING);
-      return true;
-    });
+  it('loads the iya-pep package', () => {
+    // Not a skip: without the package the PEP tests below would test nothing.
+    assert.ok(pkg, 'iya-pep could not be loaded; run npm ci (it is a dependency of this library)');
+    assert.equal(typeof pkg.Pep?.create, 'function');
+  });
+
+  it('a package that is not installed is undefined, not an error', () => {
+    assert.equal(loadIyaPep('iya-pep-not-installed-anywhere'), undefined);
     assert.throws(() => resolveConfig(baseConfig({ pep: 'no' }), process.cwd()), /pep must be an object/);
   });
 
-  it('refuses a PEP key that is the client instance key', { skip: pkg ? false : 'iya-pep is not installed' }, () => {
+  it('refuses a PEP key that is the client instance key', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gnap-pep-'));
     const other = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
     const same = join(dir, 'same.pem');
