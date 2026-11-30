@@ -67,12 +67,20 @@ export interface AccessRequest {
   context?: Record<string, unknown>;
 }
 
+/** The settings this library reads back. iya-pep keeps them on a field; a stand-in may use a function. */
+interface PepSettings {
+  mode?: unknown;
+  permitCacheMs?: number;
+  permit_cache_ms?: number;
+  application?: string;
+}
+
 /** The engine, as this library calls it. Loaded only when a `pep` section is present. */
 export interface EmbeddedPep {
-  config(): { mode?: unknown; permitCacheMs?: number; permit_cache_ms?: number; application?: string };
+  config: PepSettings | (() => PepSettings);
   keyThumbprint(): string;
   start(): void | Promise<void>;
-  stop(): void;
+  stop(): void | Promise<void>;
   decide(subject: unknown, access: unknown): unknown;
   onPolicyEvent?(payload: unknown): unknown;
   setEventStream?(state: unknown): void;
@@ -80,13 +88,30 @@ export interface EmbeddedPep {
 }
 
 interface IyaPepModule {
-  Pep?: { create?: (config: unknown) => EmbeddedPep; POLICIES_CHANGED_EVENT?: string };
+  Pep?: { create?: (config: unknown) => EmbeddedPep };
+  /** An older shape. iya-pep exports `fromJson` on the module. */
   PepConfig?: { fromJson?: (section: unknown, pdpUrl: string, application: string) => unknown };
+  fromJson?: (section: unknown, pdpUrl: string, application: string) => unknown;
+  /** An older shape. iya-pep exports `create` on the module. */
+  create?: (config: unknown) => EmbeddedPep;
   Subject?: { user?: (id: string, properties: Record<string, unknown>) => unknown };
+  user?: (id: string, properties: Record<string, unknown>) => unknown;
   Access?: { of?: (action: string, resourceType: string, resourceId: string) => unknown };
+  access?: (action: string, resourceType: string, resourceId: string) => unknown;
   EventStream?: Record<string, unknown>;
   jwkThumbprint?: (jwk: unknown) => string;
   SigningKey?: { jwkThumbprint?: (jwk: unknown) => string };
+}
+
+/** `config` is a field on iya-pep's Pep and a function on a stand-in. */
+function readSettings(pep: EmbeddedPep): PepSettings {
+  const value: unknown = pep.config;
+  if (typeof value === 'function') {
+    const read = value.call(pep) as PepSettings | undefined;
+    return read ?? {};
+  }
+  if (value && typeof value === 'object') return value;
+  return {};
 }
 
 /** A Deny that did not ask the PDP. */
@@ -174,13 +199,13 @@ function modeNameOf(mode: unknown): string {
 
 /** `local`, or `central` with a Permit cache: the receiver asks for policy-change events. */
 export function wantsEvents(pep: EmbeddedPep): boolean {
-  const config = pep.config();
+  const config = readSettings(pep);
   const cache = Number(config.permitCacheMs ?? config.permit_cache_ms ?? 0);
   return modeNameOf(config.mode) === 'local' || cache > 0;
 }
 
 export function applicationOf(pep: EmbeddedPep): string {
-  return String(pep.config().application ?? '');
+  return String(readSettings(pep).application ?? '');
 }
 
 /** `requested`, `excluded`, `down`, or `none`, from the engine's stream value. */
@@ -225,7 +250,9 @@ export function buildEmbeddedPep(
   clientKey: ClientKey,
 ): EmbeddedPep {
   const pkg = loadIyaPep();
-  if (!pkg?.PepConfig?.fromJson || !pkg.Pep?.create) throw new GnapError('config', MISSING_PACKAGE);
+  const fromJson = pkg?.PepConfig?.fromJson ?? pkg?.fromJson;
+  const create = pkg?.Pep?.create ?? pkg?.create;
+  if (typeof fromJson !== 'function' || typeof create !== 'function') throw new GnapError('config', MISSING_PACKAGE);
   const map: Record<string, unknown> = { ...section };
   if (!Object.hasOwn(map, 'signals')) map.signals = signals;
   if (!Object.hasOwn(map, 'tlsCa') && tlsCa?.includes('-----BEGIN')) map.tlsCa = tlsCa;
@@ -234,13 +261,13 @@ export function buildEmbeddedPep(
   }
   let config: unknown;
   try {
-    config = pkg.PepConfig.fromJson(map, defaultPdpUrl(grantEndpoint), application);
+    config = fromJson(map, defaultPdpUrl(grantEndpoint), application);
   } catch (err) {
     throw new GnapError('config', failureText(err), { cause: err });
   }
   let pep: EmbeddedPep;
   try {
-    pep = pkg.Pep.create(config);
+    pep = create(config);
   } catch (err) {
     throw new GnapError('config', failureText(err), { cause: err });
   }
@@ -253,13 +280,64 @@ export function buildEmbeddedPep(
     pepThumb = '';
   }
   if (clientThumb && pepThumb && clientThumb === pepThumb) throw new GnapError('config', SAME_KEY);
-  return pep;
+  return holdUntilStarted(pep);
+}
+
+/**
+ * iya-pep's `stop()` returns without setting its flag when `start()` has not
+ * yet finished the first register and pull, and that `start()` then leaves a
+ * loop running. A caller that stops as soon as the client is built, which the
+ * configuration test does, has to be remembered and applied once `start()` settles.
+ */
+function holdUntilStarted(raw: EmbeddedPep): EmbeddedPep {
+  let stopping = false;
+  let begun: Promise<unknown> | undefined;
+  const stopNow = () => raw.stop();
+  return {
+    get config() {
+      return raw.config;
+    },
+    keyThumbprint() {
+      return raw.keyThumbprint();
+    },
+    start() {
+      if (!begun) {
+        begun = Promise.resolve().then(() => raw.start());
+        void begun.then(() => {
+          if (stopping) return stopNow();
+          return undefined;
+        }, () => {
+          if (stopping) return stopNow();
+          return undefined;
+        });
+      }
+      return begun as Promise<void>;
+    },
+    stop() {
+      stopping = true;
+      if (!begun) return stopNow();
+      return begun.then(() => stopNow(), () => stopNow());
+    },
+    decide(subject, access) {
+      return raw.decide(subject, access);
+    },
+    onPolicyEvent(payload) {
+      return raw.onPolicyEvent?.(payload);
+    },
+    setEventStream(state) {
+      raw.setEventStream?.(state);
+    },
+    status() {
+      return raw.status();
+    },
+  };
 }
 
 /** The engine's access, from the plain request the caller passed. */
 export function engineAccess(pkg: IyaPepModule, access: AccessRequest): unknown {
-  const made = typeof pkg.Access?.of === 'function'
-    ? pkg.Access.of(access.action, access.resourceType, access.resourceId)
+  const of = pkg.Access?.of ?? pkg.access;
+  const made = typeof of === 'function'
+    ? of(access.action, access.resourceType, access.resourceId)
     : { action: access.action, resourceType: access.resourceType, resourceId: access.resourceId };
   if (made && typeof made === 'object') {
     const obj = made as Record<string, unknown>;
@@ -280,7 +358,8 @@ export function engineAccess(pkg: IyaPepModule, access: AccessRequest): unknown 
 export function engineSubject(pkg: IyaPepModule, person: Person): unknown {
   const id = subjectId(person);
   const properties = subjectProperties(person);
-  return typeof pkg.Subject?.user === 'function' ? pkg.Subject.user(id, properties) : { kind: 'user', id, properties };
+  const user = pkg.Subject?.user ?? pkg.user;
+  return typeof user === 'function' ? user(id, properties) : { kind: 'user', id, properties };
 }
 
 function listOf(value: unknown): readonly unknown[] {
@@ -310,13 +389,13 @@ export function pepLiveStatus(pep: EmbeddedPep | undefined): Record<string, unkn
   try {
     status = pep.status() ?? {};
   } catch (err) {
-    return { registered: false, holdsPolicy: false, mode: modeNameOf(pep.config().mode) || 'local', lastError: failureText(err) };
+    return { registered: false, holdsPolicy: false, mode: modeNameOf(readSettings(pep).mode) || 'local', lastError: failureText(err) };
   }
   const pick = (...names: string[]) => {
     for (const name of names) if (status[name] !== undefined && status[name] !== null) return status[name];
     return undefined;
   };
-  const mode = modeNameOf(pick('mode')) || modeNameOf(pep.config().mode) || 'local';
+  const mode = modeNameOf(pick('mode')) || modeNameOf(readSettings(pep).mode) || 'local';
   return {
     name: String(pick('name') ?? ''),
     mode,
