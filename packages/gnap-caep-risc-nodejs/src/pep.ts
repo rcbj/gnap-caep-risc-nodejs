@@ -179,10 +179,10 @@ export function failureText(err: unknown): string {
   return message.trim() || 'the PEP could not decide';
 }
 
-/** The package, or undefined when it is not installed. */
-export function loadIyaPep(): IyaPepModule | undefined {
+/** The package, or undefined when it is not installed. `specifier` is for the tests. */
+export function loadIyaPep(specifier = 'iya-pep'): IyaPepModule | undefined {
   try {
-    return createRequire(import.meta.url)('iya-pep') as IyaPepModule;
+    return createRequire(import.meta.url)(specifier) as IyaPepModule;
   } catch (err) {
     const code = (err as { code?: string }).code;
     if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') return undefined;
