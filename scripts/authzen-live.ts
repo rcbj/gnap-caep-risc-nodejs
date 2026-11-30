@@ -13,7 +13,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GnapClient, type Continuation, type Grant } from '../packages/gnap-caep-risc-nodejs/src/client.ts';
-import { type DecisionView } from '../packages/gnap-caep-risc-nodejs/src/pep.ts';
+import { type Decision } from '../packages/gnap-caep-risc-nodejs/src/pep.ts';
 import type { AccessRequest } from '../packages/gnap-caep-risc-nodejs/src/pep.ts';
 import type { Person } from '../packages/gnap-caep-risc-nodejs/src/subject.ts';
 
@@ -69,8 +69,8 @@ function field(item: unknown, name: string): unknown {
 }
 
 /** The host's view of a decision, as the table writes an answer. */
-function answerOf(decision: DecisionView): Record<string, unknown> {
-  if (decision.kind === 'permit') {
+function answerOf(decision: Decision): Record<string, unknown> {
+  if (decision.kind === 'Permit') {
     const out: Record<string, unknown> = { decision: 'Permit' };
     const obligations = decision.obligations.map((item) => ({
       type: String(field(item, 'kind') ?? field(item, 'type') ?? ''),
@@ -81,7 +81,7 @@ function answerOf(decision: DecisionView): Record<string, unknown> {
     if (advice.length) out.advice = advice;
     return out;
   }
-  if (decision.kind === 'deny') return { decision: 'Deny' };
+  if (decision.kind === 'Deny') return { decision: 'Deny' };
   return { decision: 'Unavailable' };
 }
 
@@ -126,7 +126,7 @@ async function ask(client: GnapClient, table: Table, row: CaseRow): Promise<{ an
   const access = accessOf(row);
   if (!row.grant) {
     const decision = await client.decide(person, access);
-    return { answer: answerOf(decision), why: decision.kind === 'permit' ? '' : decision.why };
+    return { answer: answerOf(decision), why: decision.kind === 'Permit' ? '' : decision.why };
   }
   const grant: Grant = {
     accessToken: 'unused',
@@ -146,7 +146,7 @@ async function ask(client: GnapClient, table: Table, row: CaseRow): Promise<{ an
     throw new Error(`the table names an unknown grant kind ${row.grant}`);
   }
   const decision = await client.decideGrant(grant, access);
-  return { answer: answerOf(decision), why: decision.kind === 'permit' ? '' : decision.why };
+  return { answer: answerOf(decision), why: decision.kind === 'Permit' ? '' : decision.why };
 }
 
 async function waitReady(client: GnapClient, what: string): Promise<void> {

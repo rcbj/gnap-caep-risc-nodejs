@@ -4,7 +4,7 @@ title: Remote PEP
 
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether the person a GNAP grant names may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is the shared [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) package (`github:rcbj/iya-pep-nodejs#develop`). This library builds it from your configuration, turns the GNAP sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206) and [gnap-caep-risc-nodejs #52](https://github.com/rcbj/gnap-caep-risc-nodejs/issues/52).
+This library can ask iya-sts's authorization policy whether the person a GNAP grant names may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is the shared [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) package, an optional peer dependency of this library pinned to one commit (`github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34`). This library builds it from your configuration, turns the GNAP sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206) and [gnap-caep-risc-nodejs #52](https://github.com/rcbj/gnap-caep-risc-nodejs/issues/52).
 
 The PEP never permits by default. A decision is a Permit, a Deny, or Unavailable. `httpStatus()` is 200 only for a Permit and 403 for a Deny and for Unavailable. A failure of the PEP is a 403, never a Permit.
 
@@ -82,11 +82,14 @@ The application's key, the install-time admin secret, the trust material, and th
 
 ## Build
 
+The PEP is optional, as the Rust library's `pep` feature is. `iya-pep` is an optional peer dependency pinned to one commit, so installing the library does not fetch it. To enable the PEP, install the commit this library names:
+
 ```sh
 npm install gnap-caep-risc-nodejs
+npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
 ```
 
-That installs `iya-pep` from `github:rcbj/iya-pep-nodejs#develop`. The engine is not vendored in this repository. A configuration with no `pep` section does not load the package. A `pep` section when the package is not installed is a configuration error: `the pep section needs the iya-pep package (github:rcbj/iya-pep-nodejs#develop), and it is not installed`.
+`package.json` names the commit in `peerDependencies` (and `devDependencies`, for this repository's tests), and the lockfile resolves the same one; it is never a branch. `IYA_PEP_SPEC`, exported by the library, is that spec. The engine is not vendored in this repository. The library builds and runs without the package, and a configuration with no `pep` section never loads it. A `pep` section when the package is not installed is refused when the configuration is read: `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34`. The demo depends on the package, so its image has the PEP; the test stage installs it as a development dependency and the PEP tests never skip.
 
 ## Configure
 
@@ -134,6 +137,8 @@ if (decision.isPermit()) serve(decision.obligations);
 else forbidden(status, decision.why);
 ```
 
+**The decision is `iya-pep`'s `Decision`**, re-exported as a type (`import type { Decision } from 'gnap-caep-risc-nodejs'`), as every Rust library re-exports `iya_pep::Decision`. `kind` is `Permit`, `Deny` or `Unavailable`; `why`, `obligations` and `advice` are properties; `isPermit()` and `httpStatus()` are methods. `DecisionView` is the same type under this library's earlier name. When the package is not installed (and so no `pep` section is configured), the Unavailable and Deny answers have the same shape.
+
 `decide(person, access)` is the same question for a `Person` you already hold. Neither call throws. No `pep` section is Unavailable (`no pep section is configured`).
 
 **The subject id**, in order: the directory username (the user part of an `account` subject identifier), else the ID token's `username` claim, else `preferred_username`, else `sub`. **Properties** are the ID token claims, with `acr` and `amr` filled from the `Person` when the claims lack them. Only catalogue rows are sent.
@@ -179,7 +184,7 @@ Rotate the key by deleting the file and running the install script with `--pep`,
 | Deny although the policy should permit | The policy reads a claim with no catalogue row, or a Permit carried an obligation type missing from `supportedObligations`. |
 | Policy changes take minutes (`local`) | The stream is not carrying `pep-policies-changed` (`ssfAllowedEvents`, or the transmitter refused the `PATCH`). |
 | The configuration is refused for the assertion key | It is the GNAP client instance key. The PEP needs a key of its own. |
-| `the pep section needs the iya-pep package` | The dependency is not installed. |
+| `pep is configured, and the iya-pep package is not installed` | Install the commit the message names. |
 
 ## Test central and local agree
 
@@ -200,7 +205,7 @@ ADMIN_API_CLIENT_SECRET=… node scripts/configure-iya-sts.ts --config demo/gnap
 
 The test user is given `attr1=abc123`. Defining that custom attribute uses one `admin:security` token. A Security Administrator refusal is not fatal: the script says what to add under Directory → Policies → Attribute policy → Custom attributes, then tries the value anyway.
 
-- **Unit.** `npm test` covers the PDP URL, the subject, ended grants, `ssf.addSubjects`, the same-key refusal, and the receiver's opaque subject and stream state. Engine cases run when `iya-pep` is installed and are skipped when it is not. No test binds port 3000, 8081, or 18481–18495, and none starts iya-sts.
+- **Unit.** `npm test` covers the PDP URL, the subject, ended grants, `ssf.addSubjects`, the same-key refusal, and the receiver's opaque subject and stream state. `iya-pep` is a development dependency and the PEP tests fail rather than skip without it. A child process that hides the package checks that the library still loads and answers, and that a `pep` section is refused with the message above. The manifest, the exported spec and the lockfile name the same commit. No test binds port 3000, 8081, or 18481–18495, and none starts iya-sts.
 - **Live** (`python3 scripts/live_iya_sts.py --pep`). Central, then local: `GET /orders/42` is 200, `POST` is 403, `GET /attribute-protected` is 200 for `gnap-demo-user` and 403 for `gnap-demo-denied` (`attr1=not-abc123`). The denied user's `GET /orders/42` is still 200. iya-sts's stored XACML must equal `packages/gnap-caep-risc-nodejs/test/demo_orders_policy.xml`. After the application's own policy is changed to deny `read`, local mode must apply it by `pep-policies-changed` within `PEP_FLIP_TIMEOUT` (default 30 s).
 - **Browser** (`python3 scripts/live_iya_sts.py --ui`). A fresh iya-sts, `--pep local`, then headless Chromium in the Dockerfile's `ui-browser` stage. The allowed user gets 200 on both pages. The denied user, in a new browser context, gets 403 on `/attribute-protected` and 200 on `GET /orders/42`. `POST /orders/42` is 403 for both. Screenshots go to `LIVE_UI_OUT`.
 

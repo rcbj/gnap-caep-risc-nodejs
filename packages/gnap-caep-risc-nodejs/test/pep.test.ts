@@ -2,6 +2,7 @@
 // and must load: a run where it does not fails here rather than skipping.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -12,7 +13,8 @@ import { describe, it } from 'node:test';
 import { GnapClient, type Grant } from '../src/client.ts';
 import { resolveConfig } from '../src/config.ts';
 import { GnapError } from '../src/errors.ts';
-import { DecisionView, defaultPdpUrl, loadIyaPep, POLICIES_CHANGED_EVENT, subjectId, subjectProperties, wantsEvents } from '../src/pep.ts';
+import { Decision } from 'iya-pep';
+import { decisionOf, defaultPdpUrl, IYA_PEP_SPEC, loadIyaPep, MISSING_PACKAGE, POLICIES_CHANGED_EVENT, subjectId, subjectProperties, wantsEvents } from '../src/pep.ts';
 import { SignalsReceiver } from '../src/ssf/receiver.ts';
 import type { Person } from '../src/subject.ts';
 
@@ -83,11 +85,43 @@ describe('the subject id', () => {
   });
 });
 
-describe('a decision HTTP status', () => {
+describe('a decision is the package\'s Decision', () => {
   it('is 200 only for a permit', () => {
-    assert.equal(new DecisionView('permit', '').httpStatus(), 200);
-    assert.equal(new DecisionView('deny', 'no').httpStatus(), 403);
-    assert.equal(new DecisionView('unavailable', 'down').httpStatus(), 403);
+    assert.equal(Decision.permit([], []).httpStatus(), 200);
+    assert.equal(Decision.deny('no').httpStatus(), 403);
+    assert.equal(Decision.unavailable('down').httpStatus(), 403);
+  });
+
+  it('passes the PEP\'s own Decision through, and anything else is Unavailable', () => {
+    const pkg = loadIyaPep();
+    assert.ok(pkg);
+    const permit = Decision.permit([{ id: 'o', kind: 'custom', properties: {} }], []);
+    assert.equal(decisionOf(pkg, permit), permit);
+    for (const odd of [undefined, null, {}, { kind: 'Permit', isPermit: () => true, httpStatus: () => 200 }, 'Permit']) {
+      const got = decisionOf(pkg, odd);
+      assert.ok(got instanceof Decision);
+      assert.equal(got.kind, 'Unavailable');
+      assert.equal(got.httpStatus(), 403);
+    }
+  });
+
+  it('the pinned spec is the one package.json names', async () => {
+    const { readFileSync } = await import('node:fs');
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      peerDependencies: Record<string, string>; peerDependenciesMeta: Record<string, { optional?: boolean }>;
+      devDependencies: Record<string, string>; dependencies?: Record<string, string>;
+    };
+    assert.equal(manifest.peerDependencies['iya-pep'], IYA_PEP_SPEC);
+    assert.equal(manifest.devDependencies['iya-pep'], IYA_PEP_SPEC);
+    assert.equal(manifest.peerDependenciesMeta['iya-pep']?.optional, true);
+    assert.equal(manifest.dependencies?.['iya-pep'], undefined, 'iya-pep is not a hard dependency');
+    assert.match(IYA_PEP_SPEC, /^github:rcbj\/iya-pep-nodejs#[0-9a-f]{40}$/, 'pinned to a commit, never a branch');
+    const lock = JSON.parse(readFileSync(new URL('../../../package-lock.json', import.meta.url), 'utf8')) as {
+      packages: Record<string, { resolved?: string }>;
+    };
+    const demo = JSON.parse(readFileSync(new URL('../../../demo/package.json', import.meta.url), 'utf8')) as { dependencies: Record<string, string> };
+    assert.equal(demo.dependencies['iya-pep'], IYA_PEP_SPEC, 'the demo image installs the same commit');
+    assert.ok(lock.packages['node_modules/iya-pep']?.resolved?.endsWith(`#${IYA_PEP_SPEC.split('#')[1]}`), 'the lockfile resolves the same commit');
   });
 });
 
@@ -98,11 +132,13 @@ describe('decideGrant without a PDP', () => {
     const none = await client.decideGrant(grant(), access);
     assert.equal(none.httpStatus(), 403);
     assert.equal(none.isPermit(), false);
-    assert.equal(none.kind, 'unavailable');
+    assert.equal(none.kind, 'Unavailable');
+    assert.ok(none instanceof Decision, 'the package\'s Decision, when it is installed');
     assert.equal(none.why, 'no pep section is configured');
     const nameless = await client.decideGrant(grant({ subject: undefined }), access);
     assert.equal(nameless.why, 'the grant names no subject');
-    assert.equal(nameless.kind, 'deny');
+    assert.equal(nameless.kind, 'Deny');
+    assert.ok(nameless instanceof Decision);
     assert.equal(nameless.httpStatus(), 403);
     assert.equal((await client.decide(undefined, access)).why, 'the grant names no subject');
     const expired = await client.decideGrant(grant({ expiresAt: 1 }), access);
@@ -144,12 +180,53 @@ describe('a pep section', () => {
   it('loads the iya-pep package', () => {
     // Not a skip: without the package the PEP tests below would test nothing.
     assert.ok(pkg, 'iya-pep could not be loaded; run npm ci (it is a dependency of this library)');
-    assert.equal(typeof pkg.Pep?.create, 'function');
+    assert.equal(typeof pkg.create, 'function');
+    assert.equal(typeof pkg.fromJson, 'function');
   });
 
   it('a package that is not installed is undefined, not an error', () => {
     assert.equal(loadIyaPep('iya-pep-not-installed-anywhere'), undefined);
     assert.throws(() => resolveConfig(baseConfig({ pep: 'no' }), process.cwd()), /pep must be an object/);
+  });
+
+  it('without the package the library works, and a pep section is refused saying how to enable it', () => {
+    // A child process whose resolver cannot find iya-pep, for require and import alike.
+    const hide = `
+      import { registerHooks } from 'node:module';
+      registerHooks({
+        resolve(specifier, context, next) {
+          if (specifier === 'iya-pep' || specifier.startsWith('iya-pep/')) {
+            throw Object.assign(new Error("Cannot find package 'iya-pep'"), { code: 'ERR_MODULE_NOT_FOUND' });
+          }
+          return next(specifier, context);
+        },
+      });`;
+    const program = `
+      const { GnapClient } = await import(${JSON.stringify(new URL('../src/client.ts', import.meta.url).href)});
+      const { resolveConfig } = await import(${JSON.stringify(new URL('../src/config.ts', import.meta.url).href)});
+      const { loadIyaPep } = await import(${JSON.stringify(new URL('../src/pep.ts', import.meta.url).href)});
+      const base = ${JSON.stringify(baseConfig())};
+      const out = { loaded: loadIyaPep() !== undefined };
+      const client = GnapClient.create(resolveConfig(base, process.cwd()));
+      const decision = await client.decideGrant(${JSON.stringify({ subject: { sub: 's', uid: 'ada', claims: {}, assertionVerified: true }, expiresAt: Date.now() + 600_000 })}, { action: 'read', resourceType: 'order', resourceId: '42' });
+      const nameless = await client.decideGrant(undefined, { action: 'read', resourceType: 'order', resourceId: '42' });
+      out.decision = [decision.kind, decision.why, decision.httpStatus(), decision.isPermit()];
+      out.nameless = [nameless.kind, nameless.httpStatus()];
+      try {
+        resolveConfig({ ...base, pep: { name: 'pep-test', assertionKey: '/nonexistent.pem', pdpUrl: 'https://sts.example' } }, process.cwd());
+        out.refused = 'accepted';
+      } catch (err) {
+        out.refused = [err.code, err.message];
+      }
+      process.stdout.write(JSON.stringify(out));`;
+    const run = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(hide)}`, '--input-type=module', '-e', program], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 0, run.stderr);
+    const out = JSON.parse(run.stdout) as { loaded: boolean; decision: unknown[]; nameless: unknown[]; refused: unknown };
+    assert.equal(out.loaded, false, 'the hook hides the package');
+    assert.deepEqual(out.decision, ['Unavailable', 'no pep section is configured', 403, false]);
+    assert.deepEqual(out.nameless, ['Deny', 403]);
+    assert.deepEqual(out.refused, ['config', MISSING_PACKAGE]);
+    assert.ok(MISSING_PACKAGE.includes(`npm install ${IYA_PEP_SPEC}`));
   });
 
   it('refuses a PEP key that is the client instance key', () => {

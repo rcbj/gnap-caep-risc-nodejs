@@ -1,6 +1,6 @@
 # gnap-caep-risc-nodejs
 
-A **server-side GNAP client** for traditional Node.js web applications, written in TypeScript and usable from JavaScript, and a traditional web demo built on it. The key is registered and proved by mutual TLS, an HTTP message signature, or a detached JWS. Tokens are key-bound. The library also receives CAEP and RISC events on one Shared Signals poll stream. [iya-pep](https://github.com/rcbj/iya-pep-nodejs) is the only runtime dependency, and it is loaded only when a configuration has a `pep` section.
+A **server-side GNAP client** for traditional Node.js web applications, written in TypeScript and usable from JavaScript, and a traditional web demo built on it. The key is registered and proved by mutual TLS, an HTTP message signature, or a detached JWS. Tokens are key-bound. The library also receives CAEP and RISC events on one Shared Signals poll stream. It has no runtime dependency. The embedded PEP, [iya-pep](https://github.com/rcbj/iya-pep-nodejs), is an optional peer dependency pinned to one commit: install it to enable a `pep` section ([docs/remote-pep.md](docs/remote-pep.md#build)). It is loaded only when a configuration has a `pep` section, and a `pep` section without it is refused.
 
 The configuration uses the same names as [`gnap-caep-js`](https://github.com/rcbj/gnap-caep-js) where they overlap. That project is a browser application and identifies itself with a `class_id`. This one is a server, and the key is the credential.
 

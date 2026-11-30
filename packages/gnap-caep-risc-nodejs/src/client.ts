@@ -16,8 +16,8 @@ import { detachedJws } from './jwsd.ts';
 import { publicKeyObject, type ClientKey } from './keys.ts';
 import { readConfigFile, resolveConfig, isLoopback, type ResolvedConfig } from './config.ts';
 import {
-  deny, engineAccess, engineSubject, failureText, loadIyaPep, pepLiveStatus, unavailable, viewOf,
-  type AccessRequest, type DecisionView, type EmbeddedPep,
+  decisionOf, deny, engineAccess, engineSubject, failureText, loadIyaPep, pepLiveStatus, unavailable,
+  type AccessRequest, type Decision, type EmbeddedPep,
 } from './pep.ts';
 import { personFrom, type Person } from './subject.ts';
 import type { Jwk } from './ssf/jws.ts';
@@ -328,7 +328,7 @@ export class GnapClient {
    * the answer is unavailable: nothing here permits by default. This does
    * not throw. `httpStatus()` is 200 only for a Permit.
    */
-  async decide(person: Person | undefined, access: AccessRequest): Promise<DecisionView> {
+  async decide(person: Person | undefined, access: AccessRequest): Promise<Decision> {
     if (!person) return deny('the grant names no subject');
     if (!this.config.pep) return unavailable('no pep section is configured');
     if (this.#pepReady) await this.#pepReady;
@@ -336,7 +336,7 @@ export class GnapClient {
     const pkg = loadIyaPep();
     if (!pkg) return unavailable('the PEP could not decide');
     try {
-      return viewOf(await this.config.pep.decide(engineSubject(pkg, person), engineAccess(pkg, access)));
+      return decisionOf(pkg, await this.config.pep.decide(engineSubject(pkg, person), engineAccess(pkg, access)));
     } catch (err) {
       return unavailable(failureText(err));
     }
@@ -347,7 +347,7 @@ export class GnapClient {
    * is denied without asking: no subject, one this client revoked, or one
    * whose access token has expired. This does not throw.
    */
-  async decideGrant(grant: Grant | undefined, access: AccessRequest): Promise<DecisionView> {
+  async decideGrant(grant: Grant | undefined, access: AccessRequest): Promise<Decision> {
     if (!grant?.subject) return deny('the grant names no subject');
     if (grant.continue && this.#revoked.includes(grant.continue.uri)) return deny('the grant was revoked');
     if (grant.expiresAt !== undefined && grant.expiresAt <= Date.now()) return deny("the grant's access token has expired");
