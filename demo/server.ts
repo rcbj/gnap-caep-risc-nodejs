@@ -37,13 +37,27 @@
 //
 // SEVERAL USERS AT ONCE. Every request is handled concurrently by node:http. Per-person state lives in
 // that person's session; the process-wide state is the receiver, its client-only grant, and the event
-// lists every signed-in user sees (deliberately shared; capped). One browser finishing two sign-ins at
-// once keeps both: each callback merges into the browser's account set rather than replacing it, and
-// clears only the pending grant it used.
+// lists every signed-in user sees (deliberately shared; capped).
+//
+// ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
+// browser away, so an `aset` cookie planted earlier no longer reaches the set the person signs in to,
+// and records that id in the sealed pending cookie. A callback merges into the browser's set only when
+// the `aset` it carries is live and is the one its pending cookie recorded; it never renames the set,
+// so two tabs of one browser finishing at once both land in it. It clears only the pending grant it
+// used. A callback that finds a live `aset` other than the one it started from is refused rather than
+// merged into it or replacing it. No set id ever leads to another one.
+//
+// A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
+// callback to place its person creates the set and claims the browser's other outstanding pending
+// grants; a callback whose pending cookie names a claimed grant is from that same browser, found no set
+// because the first response has not reached it yet, and creates no session: its grant is dropped,
+// nothing is tracked, and the tab is told to sign in again. The claim is by pending-grant id, which only
+// that browser's sealed cookie carries, so it can never place or drop a sign-in in another browser.
 //
 // Two cookies. `gpending` names the outstanding grants (their ids only; the continuation stays in this
-// process), HMAC-signed, scoped to /callback, SameSite=Lax. It is not Secure on an http finish URI,
-// including localhost. `aset` is the account set. Tokens never reach the browser.
+// process) and the account set they were started from, HMAC-signed, SameSite=Lax, path /: /login reads
+// it to keep earlier tabs' grants outstanding. It is not Secure on an http finish URI, including
+// localhost. `aset` is the account set. Tokens never reach the browser.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -543,46 +557,46 @@ function explain(err: unknown): string {
   return (err as Error).message;
 }
 
-/** How long an account set's previous id still reaches it, for a callback that was already in flight. */
-const RENAME_MS = 30_000;
-/** Old set id -> the id it was renamed to. Followed only by a sign-in callback, never by a page. */
-const renamedSets = new Map<string, { to: string; until: number }>();
-
-function renamedTarget(id: string | undefined): string | undefined {
-  let at = id;
-  for (let hops = 0; at && hops < 8; hops += 1) {
-    const next = renamedSets.get(at);
-    if (!next) break;
-    if (next.until <= Date.now()) {
-      renamedSets.delete(at);
-      return undefined;
-    }
-    at = next.to;
-  }
-  return at && at !== id && accountSets.has(at) ? at : undefined;
-}
-
-function rename(from: string, to: string): void {
-  renamedSets.set(from, { to, until: Date.now() + RENAME_MS });
-  const now = Date.now();
-  for (const [k, v] of renamedSets) {
-    if (renamedSets.size <= MAX_SESSIONS && v.until > now) break;
-    renamedSets.delete(k);
-  }
-}
-
 /**
- * Adds a signed-in person to the browser's account set, given the set the browser's cookie names and
- * the one its pending sign-in started from (or the candidate id /login chose when there was none).
- *
- * A set the browser holds is moved to a fresh id at every sign-in, so an `aset` cookie planted
- * before the sign-in does not reach the person who signs in. Its old id leads to the new one for
- * RENAME_MS, for callbacks only: a second callback that was already in flight in the same browser
- * merges into the same set and is answered with the same id, so whichever response the browser
- * applies last, it holds every account. Every change to the sets happens with no await in between,
- * so concurrent callbacks cannot interleave inside it.
+ * Pending-grant ids of a browser whose first account set a callback created, each with that set: the
+ * creating callback's own id and every other id its pending cookie named. A callback with no live set
+ * whose pending cookie names one of these while that set is still live is a second sign-in from the
+ * same browser that finished at the same moment, and is not placed. Nothing here is ever used to reach
+ * a set. Each id is random and carried only by that browser's sealed cookie. Capped by count.
  */
-async function placeSession(cookieSet: string | undefined, pendingSet: string | undefined, person: Person, grant: Grant): Promise<{ account: string; setCookie: string }> {
+const claimedPending = new Map<string, string>();
+
+function claim(ids: readonly string[], setId: string): void {
+  for (const id of ids) {
+    claimedPending.delete(id);
+    claimedPending.set(id, setId);
+  }
+  while (claimedPending.size > MAX_SESSIONS) claimedPending.delete(claimedPending.keys().next().value!);
+}
+
+/** Whether another sign-in from this browser already created its first account set, still live. */
+function siblingPlaced(ids: readonly string[]): boolean {
+  return ids.some((id) => {
+    const setId = claimedPending.get(id);
+    return setId !== undefined && accountSets.has(setId);
+  });
+}
+
+/** Moves a live account set to a fresh id; the old id stops working at once. */
+function renewSet(held: string): string {
+  const setId = randomBytes(32).toString('base64url');
+  const members = accountSets.get(held) ?? [];
+  accountSets.set(setId, members);
+  accountSets.delete(held);
+  for (const x of members) {
+    const s = sessions.get(x);
+    if (s) s.setId = setId;
+  }
+  return setId;
+}
+
+/** Ends sessions past their expiry when the store is full; throws when it is still full. */
+function roomForSession(): void {
   if (sessions.size >= MAX_SESSIONS) {
     for (const [k, s] of sessions) {
       if (s.expires > Date.now()) continue;
@@ -591,37 +605,33 @@ async function placeSession(cookieSet: string | undefined, pendingSet: string | 
     }
   }
   if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
+}
+
+/** A new, empty account set. */
+function newSet(): string {
+  const setId = randomBytes(32).toString('base64url');
+  accountSets.set(setId, []);
+  return setId;
+}
+
+/**
+ * Adds a signed-in person to an account set the caller chose (a live one, or one newSet() just made)
+ * with no await since its last look at the sets. Nothing here awaits before the set is written, so
+ * concurrent callbacks cannot interleave inside the choice.
+ */
+async function placeSession(into: string, person: Person, grant: Grant): Promise<{ account: string; setId: string; setCookie: string }> {
   const sid = randomBytes(32).toString('base64url');
   const until = Date.now() + SESSION_MS;
-  const held = [cookieSet, pendingSet].find((id): id is string => !!id && accountSets.has(id));
-  const followed = held ? undefined : renamedTarget(cookieSet) ?? renamedTarget(pendingSet);
-  let setId: string;
-  if (held) {
-    setId = randomBytes(32).toString('base64url');
-    accountSets.set(setId, accountSets.get(held)!);
-    accountSets.delete(held);
-    for (const x of accountSets.get(setId)!) {
-      const s = sessions.get(x);
-      if (s) s.setId = setId;
-    }
-    rename(held, setId);
-  } else if (followed) {
-    setId = followed;
-  } else {
-    setId = randomBytes(32).toString('base64url');
-    accountSets.set(setId, []);
-    if (pendingSet) rename(pendingSet, setId);
-  }
   const shown = personWithAccessTokenUid(person, grant.accessToken);
-  const existing = accountsOfSet(setId).find((a) => samePerson(a.session.person, shown));
+  const existing = accountsOfSet(into).find((a) => samePerson(a.session.person, shown));
   const account = existing?.session.account ?? randomBytes(9).toString('base64url');
-  sessions.set(sid, { person: shown, grant, expires: until, signals: [], setId, account });
+  sessions.set(sid, { person: shown, grant, expires: until, signals: [], setId: into, account });
   if (existing) endSession(existing.sid);
-  const order = [...(accountSets.get(setId) ?? [])];
+  const order = [...(accountSets.get(into) ?? [])];
   const at = existing ? order.indexOf(existing.sid) : -1;
   if (at >= 0) order[at] = sid;
   else order.push(sid);
-  accountSets.set(setId, order);
+  accountSets.set(into, order);
   if (existing) {
     tell(existing.sid, 'replaced', {});
     await receiver?.untrack(existing.sid);
@@ -629,8 +639,8 @@ async function placeSession(cookieSet: string | undefined, pendingSet: string | 
   startReceiver();
   await watch(sid, shown, until);
   console.log(`signed in ${who(shown)} (${shown.sub}); ${order.length} account(s) in this browser`);
-  const longest = Math.max(...(accountSets.get(setId) ?? [sid]).map((x) => sessions.get(x)?.expires ?? 0));
-  return { account, setCookie: cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) }) };
+  const longest = Math.max(...(accountSets.get(into) ?? [sid]).map((x) => sessions.get(x)?.expires ?? 0));
+  return { account, setId: into, setCookie: cookie('aset', into, { maxAge: Math.floor((longest - Date.now()) / 1000) }) };
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -793,7 +803,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/' && method === 'GET') {
     const first = accountsOf(req)[0];
     if (first) {
-      res.writeHead(303, { location: `/u/${first.session.account}/${url.searchParams.get('gone') ? '?gone=1' : ''}`, 'cache-control': 'no-store' });
+      const carried = url.searchParams.get('gone') ? '?gone=1' : url.searchParams.get('again') ? '?again=1' : '';
+      res.writeHead(303, { location: `/u/${first.session.account}/${carried}`, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -807,7 +818,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const notice = url.searchParams.get('verify') === 'sent'
       ? 'Verification event requested; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The transmitter refused the verification request; see the demo\'s log.' : undefined;
-    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.' : undefined;
+    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
+      : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;
     return send(res, 200, home(session, gnap, gone && !session ? gone : problem, tab, notice, accountsOf(req), gone), session ? {
       'content-security-policy': SIGNED_IN_CSP,
     } : {});
@@ -822,20 +834,25 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         ...(person?.sub ? { expectedSub: person.sub } : {}),
         ...(person?.sub && person.iss ? { user: { sub_ids: [{ format: 'iss_sub', iss: person.iss, sub: person.sub }] } } : {}),
       });
+      if ('grant' in started) roomForSession();
+      const setNow = cookies(req).aset;
+      // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
+      const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
       if ('grant' in started) {
-        const placed = await placeSession(cookies(req).aset, undefined, started.grant.subject ?? { sub: 'unknown', claims: {}, assertionVerified: false }, started.grant);
+        const placed = await placeSession(set ?? newSet(), started.grant.subject ?? { sub: 'unknown', claims: {}, assertionVerified: false }, started.grant);
         res.writeHead(303, { location: `/u/${placed.account}/`, 'set-cookie': placed.setCookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
         res.end();
         return;
       }
       const earlier = unseal<PendingCookie>(cookies(req).gpending);
       const ids = [started.pending.id, ...(earlier?.ids ?? [])].slice(0, 3);
-      const setNow = cookies(req).aset;
-      // The set the sign-in joins: the browser's live one, or else a candidate id shared by every
-      // sign-in this browser starts before one finishes, so two finishing at once land together.
-      const set = setNow && accountSets.has(setNow) ? setNow : earlier?.set ?? randomBytes(32).toString('base64url');
-      const pending = cookie('gpending', sealed({ ids, set }), { path: '/callback', maxAge: 600 });
-      res.writeHead(302, { location: started.redirectUrl, 'set-cookie': pending, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      const pending = cookie('gpending', sealed({ ids, ...(set ? { set } : {}) }), { maxAge: 600 });
+      const setCookies = [pending];
+      if (set) {
+        const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
+        setCookies.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
+      }
+      res.writeHead(302, { location: started.redirectUrl, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end();
     } catch (err) {
       const what = explain(err);
@@ -848,19 +865,45 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/callback' && method === 'GET') {
     const gnap = client();
     const pending = unseal<PendingCookie>(cookies(req).gpending);
-    const clearPending = cookie('gpending', '', { path: '/callback', maxAge: 0 });
+    const clearPending = cookie('gpending', '', { maxAge: 0 });
     try {
       const done = await gnap.finishRedirect(url.searchParams, { allowedIds: pending?.ids ?? [] });
       if (!done.grant.subject) throw new GnapError('validation', 'the grant has no subject');
-      const placed = await placeSession(cookies(req).aset, pending?.set, done.grant.subject, done.grant);
+      // From here to placeSession's write of the set there is no await, so no other callback changes
+      // the sets between this look and that write.
+      const ids = pending?.ids ?? [];
       // Only the grant this callback used leaves the cookie: another tab's sign-in can still finish.
-      const left = (pending?.ids ?? []).filter((id) => id !== done.pendingId);
-      const pendingNow = left.length
-        ? cookie('gpending', sealed({ ids: left, ...(pending?.set ? { set: pending.set } : {}) }), { path: '/callback', maxAge: 600 })
+      const left = ids.filter((id) => id !== done.pendingId);
+      const pendingWith = (set: string | undefined) => left.length
+        ? cookie('gpending', sealed({ ids: left, ...(set ? { set } : {}) }), { maxAge: 600 })
         : clearPending;
+      const setNow = cookies(req).aset;
+      // The browser's set, only when its cookie is the set this sign-in started from (or a callback of
+      // this browser created since): a set id planted in between is not merged into.
+      const live = pending?.set && setNow === pending.set && accountSets.has(pending.set) ? pending.set : undefined;
+      if (!live && siblingPlaced(ids)) {
+        // Another sign-in from this browser created its first set a moment ago and this callback did
+        // not see it yet. The browser keeps that one; this person is not signed in here.
+        claimedPending.delete(done.pendingId);
+        console.log(`sign-in of ${who(done.grant.subject)} not kept: another sign-in in the same browser finished at the same moment`);
+        res.writeHead(303, { location: '/?again=1', 'set-cookie': pendingWith(pending?.set), 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+        res.end();
+        return;
+      }
+      if (!live && setNow && accountSets.has(setNow)) {
+        // The browser holds a set this sign-in did not start from: planted, or changed by a sign-in
+        // started at the same moment. It is neither joined nor replaced.
+        throw new GnapError('validation', 'this browser\'s accounts changed while the sign-in was under way; start it again');
+      }
+      roomForSession();
+      const into = live ?? newSet();
+      // The browser's first set: its other outstanding grants are claimed, so a callback of theirs
+      // that finishes before this response reaches the browser is not placed in a second set.
+      if (!live) claim(ids, into);
+      const placed = await placeSession(into, done.grant.subject, done.grant);
       res.writeHead(303, {
         location: `/u/${placed.account}/`,
-        'set-cookie': [pendingNow, placed.setCookie],
+        'set-cookie': [pendingWith(placed.setId), placed.setCookie],
         'cache-control': 'no-store',
         'referrer-policy': 'no-referrer',
       });
