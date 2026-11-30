@@ -19,7 +19,11 @@
 //   POST /logout          signs every account in this browser out of this application
 //   GET  /healthz         for the container's health check
 //   GET  /live-status     JSON for scripts/live_iya_sts.py: signedIn and subject for this browser, the
-//                         receiver state, and the type and jti of every event received. No tokens.
+//                         receiver state, the type and jti of every event received, and `pep` when a
+//                         pep section is configured. No tokens.
+//   GET  /attribute-protected   the PEP decides read on attribute-protected/attr1 (401, then 200 or 403)
+//   GET  /orders/<id>     read on that order; any other method is write. 401, then 200 or 403.
+//   GET  /pep-status      the PEP's status for a signed-in browser. 401 without a session.
 //
 // SHARED SIGNALS starts after the first successful grant, not when the process starts, so the home page
 // does not contact the authorization server. One poll stream, authenticated by a GNAP access token and
@@ -37,7 +41,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  EVENT, GnapClient, GnapError, SignalsReceiver, trackedFromPerson,
+  DecisionView, EVENT, GnapClient, GnapError, SignalsReceiver, trackedFromPerson,
   type Grant, type Person, type SignalEvent,
 } from 'gnap-caep-risc-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
@@ -149,7 +153,8 @@ const familyOf = (uri: string): LoggedEvent['family'] => (/\/caep\//.test(uri) ?
 // The heading and the account list prefer the access token's `uid` claim. Without that
 // claim they use the user part of the account subject identifier. Shared Signals match
 // the protocol subject, not either of those names.
-const who = (person: Person) => person.uid || person.preferredUsername || person.email || person.name || person.sub;
+const claimUsername = (person: Person) => typeof person.claims.username === 'string' ? person.claims.username : '';
+const who = (person: Person) => person.uid || claimUsername(person) || person.preferredUsername || person.email || person.name || person.sub;
 
 const LOG_SIZE = 25;
 let sequence = 0;
@@ -210,6 +215,8 @@ function startReceiver(): void {
       console.log(`ssf: ${shortType(event.type)} ended ${ids.length} local session(s)`);
     },
   });
+  r.setAddSubjects(gnap.config.addSubjects);
+  r.usePep(gnap.pep);
   r.on('*', (event: SignalEvent) => {
     liveEvents.push({ type: event.type, jti: event.jti });
     if (liveEvents.length > 100) liveEvents.shift();
@@ -333,12 +340,25 @@ function send(res: ServerResponse, status: number, body: string | Buffer, header
   res.end(body);
 }
 
-function page(title: string, body: string): string {
+function siteNav(): string {
+  return `<nav class="site-nav" aria-label="Demo pages"><a href="/">Demo home</a><a href="/attribute-protected">Attribute-protected</a><a href="/orders/42">Order 42</a></nav>`;
+}
+
+function accountMenu(person: Person): string {
+  const name = esc(who(person));
+  return `<details class="acct-menu"><summary aria-label="Account menu"><span class="menu-name" title="${name}">${name}</span></summary><form method="post" action="/logout"><button type="submit">Sign out</button></form></details>`;
+}
+
+function signedInChrome(person: Person): string {
+  return `<div class="topbar">${siteNav()}${accountMenu(person)}</div>`;
+}
+
+function page(title: string, body: string, chrome = ''): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">gnap-caep-risc-nodejs demo</a></header><main>
+<body><header><a href="/">gnap-caep-risc-nodejs demo</a></header>${chrome}<main>
 ${body}
 </main><footer>A traditional web application signing in with GNAP through <a href="https://www.npmjs.com/package/gnap-caep-risc-nodejs">gnap-caep-risc-nodejs</a>.</footer></body>
 </html>
@@ -452,7 +472,7 @@ ${tabs(base, tab, count)}
 <p id="signal-toast" class="notice" hidden></p>
 <div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
-<script src="/app.js"></script>`);
+<script src="/app.js"></script>`, signedInChrome(session.person));
   }
   return page('Sign in', `<h1>Sign in with GNAP</h1>
 ${problem ? `<p class="problem">${esc(problem)}</p>` : ''}
@@ -529,6 +549,28 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+async function protect(
+  req: IncomingMessage,
+  res: ServerResponse,
+  action: string,
+  resourceType: string,
+  resourceId: string,
+  draw: (decision: DecisionView) => { title: string; body: string },
+): Promise<void> {
+  const first = accountsOf(req)[0];
+  if (!first) {
+    return send(res, 401, page('Sign in', `<h1>Sign in first</h1>
+<p>Sign in first.</p>
+<p class="buttons"><a class="button primary" href="/login">Sign in with GNAP</a></p>`));
+  }
+  const gnap = tryClient();
+  const decision = gnap
+    ? await gnap.decideGrant(first.session.grant, { action, resourceType, resourceId })
+    : new DecisionView('unavailable', gnapError || 'the client did not load');
+  const drawn = draw(decision);
+  return send(res, decision.httpStatus(), page(drawn.title, drawn.body, signedInChrome(first.session.person)));
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://demo.invalid');
   const method = req.method ?? 'GET';
@@ -537,12 +579,48 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/styles.css') return send(res, 200, STYLES, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'max-age=300' });
   if (url.pathname === '/live-status' && method === 'GET') {
     const first = accountsOf(req)[0];
+    const pep = tryClient()?.pepStatus();
     return send(res, 200, JSON.stringify({
       signedIn: Boolean(first),
       subject: first ? who(first.session.person) : null,
       receiver: receiverState,
       events: liveEvents,
+      ...(pep ? { pep } : {}),
     }), { 'content-type': 'application/json' });
+  }
+  if (url.pathname === '/pep-status' && method === 'GET') {
+    if (!accountsOf(req)[0]) return send(res, 401, 'sign in first', { 'content-type': 'text/plain' });
+    const live = tryClient()?.pepStatus();
+    const body = live
+      ? { enabled: true, registered: live.registered, mode: live.mode, policy: { held: live.holdsPolicy, count: live.policyCount, syncToken: live.syncToken }, eventsReceived: live.eventsReceived }
+      : { enabled: false, registered: false, mode: null, policy: { held: false, count: 0 }, why: 'no pep section is configured' };
+    return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json' });
+  }
+  if (url.pathname === '/attribute-protected') {
+    return protect(req, res, 'read', 'attribute-protected', 'attr1', (decision) => {
+      const what = `<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts's PIP for it: it is not in your grant or its ID token assertion.</small></p>`;
+      if (decision.isPermit()) {
+        return { title: 'Attribute-protected', body: `<h1>Allowed</h1><p class="notice">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>${what}` };
+      }
+      if (decision.kind === 'deny') {
+        return { title: 'Forbidden', body: `<h1>Not allowed</h1><p class="problem">The PEP denied it: ${esc(decision.why)}</p>${what}` };
+      }
+      return { title: 'No decision', body: `<h1>No decision</h1><p class="problem">The PEP could not decide: ${esc(decision.why)}</p>${what}` };
+    });
+  }
+  const order = /^\/orders\/([^/]+)$/.exec(url.pathname);
+  if (order?.[1]) {
+    const id = order[1];
+    const action = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
+    return protect(req, res, action, 'order', id, (decision) => {
+      if (decision.isPermit()) {
+        return { title: 'Order', body: `<h1>Order ${esc(id)}</h1><p>The PEP permitted <code>${esc(action)}</code>.</p>` };
+      }
+      if (decision.kind === 'deny') {
+        return { title: 'Forbidden', body: `<h1>Not allowed</h1><p>The PEP denied <code>${esc(action)}</code> on order ${esc(id)}: ${esc(decision.why)}</p>` };
+      }
+      return { title: 'No decision', body: `<h1>No decision</h1><p>The PEP could not decide: ${esc(decision.why)}</p>` };
+    });
   }
   if (url.pathname === '/app.js') return send(res, 200, APP_JS, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'max-age=300' });
 

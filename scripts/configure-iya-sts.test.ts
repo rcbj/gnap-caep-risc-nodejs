@@ -3,14 +3,16 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import https from 'node:https';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
-  MULTIPLE_ACCOUNTS, SSF_ROLES, adminTls, filesOf, idpFromGrant, parseArgs, planFor, realmOf, userAttributes,
+  ACR_ATTRIBUTE, ATTRIBUTE_PROTECTED, MULTIPLE_ACCOUNTS, PEP_EVENT, PEP_GROUP, PEP_KEY, SSF_ROLES, TEST_ATTRIBUTE,
+  TEST_ATTRIBUTE_VALUE, adminTls, filesOf, idpFromGrant, makePepKey, ordersPolicy, parseArgs, pepPlan, planFor,
+  realmOf, userAttributes, writePepSection,
 } from './configure-iya-sts.ts';
 import { demoPort, onPort, redirectsFor } from './redirects.mjs';
 import { fetchTrustChain, saveTrustChain, trustPath } from './trust-chain.mjs';
@@ -146,9 +148,68 @@ describe('configure-iya-sts', () => {
     assert.equal(parseArgs([], { PUBLIC_URL: 'http://demo.test' }).publicUrlGiven, true);
     assert.equal(args.testUser, '');
     assert.equal(args.dryRun, true);
+    assert.equal(args.pep, '');
     assert.equal(args.config.endsWith('/demo/gnap.json'), true);
+    assert.equal(parseArgs(['--pep'], {}).pep, 'local');
+    assert.equal(parseArgs(['--pep', 'central'], {}).pep, 'central');
+    assert.equal(parseArgs(['--pep', 'local', '--pep-name', 'pep.demo'], {}).pepName, 'pep.demo');
+    assert.throws(() => parseArgs(['--pep', 'remote'], {}), /central or local/);
+    assert.throws(() => parseArgs(['--pep-name', 'has space'], {}), /pep-name/);
     assert.throws(() => parseArgs(['--idp', 'http://idp.test'], {}), /https/);
     assert.throws(() => parseArgs(['--bogus'], {}), /Unknown argument/);
+  });
+
+  it('describes the orders policy and the pep plan', () => {
+    const alfa = ordersPolicy();
+    assert.match(alfa, /namespace gnapdemo \{/);
+    assert.match(alfa, /id = "urn:example:gnapdemo-orders"/);
+    assert.match(alfa, /permit/);
+    assert.match(alfa, /integerGreaterThan\(stringBagSize\(acr\), 0\)/);
+    assert.match(alfa, new RegExp(`id = "${ACR_ATTRIBUTE}"`));
+    assert.match(alfa, new RegExp(`rtype == "${ATTRIBUTE_PROTECTED}"`));
+    assert.match(alfa, new RegExp(`${TEST_ATTRIBUTE} == "${TEST_ATTRIBUTE_VALUE}"`));
+    assert.match(alfa, /rule otherwise \{\s*deny/s);
+    const locked = ordersPolicy('gnapdemolocked', 'deny');
+    assert.match(locked, /id = "urn:example:gnapdemolocked-orders"/);
+    assert.equal(locked.includes('integerGreaterThan'), false);
+    assert.match(locked, /rule readOrder \{\s*deny/s);
+    const files = filesOf(config, 'http://localhost:3000');
+    const plan = pepPlan(files, 'https://idp.test/realm/acme', 'pep-gnap-demo', 'local');
+    assert.ok(plan.some((line) => line.includes('/users/create') && line.includes('pep-gnap-demo')));
+    assert.ok(plan.some((line) => line.includes(PEP_GROUP)));
+    assert.ok(plan.some((line) => line.includes(PEP_KEY) && line.includes('0600')));
+    assert.ok(plan.some((line) => line.includes('issue-pep-credential')));
+    assert.ok(plan.some((line) => line.includes('set-attribute') && line.includes(ACR_ATTRIBUTE)));
+    assert.ok(plan.some((line) => line.includes('import-alfa')));
+    assert.ok(plan.some((line) => line.includes('fga-enable')));
+    assert.ok(plan.some((line) => line.includes(PEP_EVENT)));
+    assert.ok(plan.some((line) => line.includes('"mode": "local"') && line.includes('"assertionKey"')));
+    const central = pepPlan(files, 'https://idp.test', 'other', 'central').join('\n');
+    assert.match(central, /"mode": "central"/);
+    assert.match(central, /bound to gnap-caep-risc-demo/);
+  });
+
+  it('keeps other pep members and makes a P-256 key only when asked', () => {
+    const path = join(dir, 'with-pep.json');
+    writeFileSync(path, `${JSON.stringify({ application: 'demo', pep: { signals: false, pollIntervalMs: 2000 } }, null, 2)}\n`);
+    writePepSection(path, 'pep-gnap-demo', 'central');
+    const written = JSON.parse(readFileSync(path, 'utf8')) as { pep: Record<string, unknown> };
+    assert.deepEqual(written.pep, {
+      signals: false, pollIntervalMs: 2000, name: 'pep-gnap-demo', mode: 'central', assertionKey: PEP_KEY,
+    });
+    let openssl = true;
+    try {
+      execFileSync('openssl', ['version'], { stdio: 'ignore' });
+    } catch {
+      openssl = false;
+    }
+    if (!openssl) return;
+    const key = join(dir, 'pep-key.pem');
+    makePepKey(key);
+    assert.equal(statSync(key).mode & 0o777, 0o600);
+    const pub = execFileSync('openssl', ['pkey', '-in', key, '-pubout'], { encoding: 'utf8' });
+    assert.match(pub, /BEGIN PUBLIC KEY/);
+    chmodSync(key, 0o600);
   });
 
   it('registers a loopback finish URI on the port the demo listens on', () => {

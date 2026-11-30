@@ -1,0 +1,340 @@
+// The embedded iya-sts PEP (iya-sts #1206, this repository's #52). The PEP
+// itself is the shared `iya-pep` package. This file only wires it in:
+//
+// - A `pep` section is off unless present. `pdpUrl` defaults to the realm
+//   the grant endpoint belongs to, and `application` to this client's
+//   registered identifier. `signals` follows the Shared Signals receiver
+//   and `tlsCa` the library's trust anchors, unless the section says
+//   otherwise. A relative `assertionKey` is read from the configuration's
+//   directory, like `privateKey`.
+// - The PEP's key is compared with the GNAP client instance key only, by
+//   JWK thumbprint. The certificate's x5t#S256 is not that thumbprint.
+// - A grant's person becomes the PEP's subject. No request header is read.
+// - A receiver given this PEP asks for `pep-policies-changed` in local mode,
+//   or in central mode with a Permit cache.
+
+import { createPublicKey } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { isAbsolute, resolve } from 'node:path';
+import { GnapError } from './errors.ts';
+import { jwkThumbprint, type ClientKey } from './keys.ts';
+import type { Person } from './subject.ts';
+
+/** The Shared Signals event that says this application's policies changed. */
+export const POLICIES_CHANGED_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
+
+const MISSING_PACKAGE = 'the pep section needs the iya-pep package (github:rcbj/iya-pep-nodejs#develop), and it is not installed';
+const SAME_KEY = 'pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own';
+
+export type DecisionKind = 'permit' | 'deny' | 'unavailable';
+
+/**
+ * A decision this library can return without the engine. A Permit is the only
+ * yes. `httpStatus()` is 200 for a Permit and 403 for a Deny and for
+ * Unavailable.
+ */
+export class DecisionView {
+  readonly kind: DecisionKind;
+  readonly why: string;
+  readonly obligations: readonly unknown[];
+  readonly advice: readonly unknown[];
+
+  constructor(kind: DecisionKind, why: string, obligations: readonly unknown[] = [], advice: readonly unknown[] = []) {
+    this.kind = kind;
+    this.why = why;
+    this.obligations = obligations;
+    this.advice = advice;
+  }
+
+  /** True only for a Permit. */
+  isPermit(): boolean {
+    return this.kind === 'permit';
+  }
+
+  /** 200 for a Permit, 403 for everything else. */
+  httpStatus(): number {
+    return this.isPermit() ? 200 : 403;
+  }
+}
+
+/** What the subject wants to do, to what. The demo passes this; the library builds the engine's access. */
+export interface AccessRequest {
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  actionProperties?: Record<string, unknown>;
+  resourceProperties?: Record<string, unknown>;
+  context?: Record<string, unknown>;
+}
+
+/** The engine, as this library calls it. Loaded only when a `pep` section is present. */
+export interface EmbeddedPep {
+  config(): { mode?: unknown; permitCacheMs?: number; permit_cache_ms?: number; application?: string };
+  keyThumbprint(): string;
+  start(): void | Promise<void>;
+  stop(): void;
+  decide(subject: unknown, access: unknown): unknown;
+  onPolicyEvent?(payload: unknown): unknown;
+  setEventStream?(state: unknown): void;
+  status(): Record<string, unknown>;
+}
+
+interface IyaPepModule {
+  Pep?: { create?: (config: unknown) => EmbeddedPep; POLICIES_CHANGED_EVENT?: string };
+  PepConfig?: { fromJson?: (section: unknown, pdpUrl: string, application: string) => unknown };
+  Subject?: { user?: (id: string, properties: Record<string, unknown>) => unknown };
+  Access?: { of?: (action: string, resourceType: string, resourceId: string) => unknown };
+  EventStream?: Record<string, unknown>;
+  jwkThumbprint?: (jwk: unknown) => string;
+  SigningKey?: { jwkThumbprint?: (jwk: unknown) => string };
+}
+
+/** A Deny that did not ask the PDP. */
+export function deny(why: string): DecisionView {
+  return new DecisionView('deny', why);
+}
+
+/** No PEP is configured, or a decision could not be asked. */
+export function unavailable(why: string): DecisionView {
+  return new DecisionView('unavailable', why);
+}
+
+/**
+ * The iya-sts base a GNAP grant endpoint belongs to, realm prefix kept.
+ * `https://sts/realm/acme/gnap` and a named server's
+ * `https://sts/realm/acme/as/gnap` both give `https://sts/realm/acme`.
+ * `https://sts/gnap` gives `https://sts`. An unparseable URL, a non-http(s)
+ * URL, or one with no host gives `""`. `idTokenIssuer` is not used: it is
+ * the origin and drops the realm.
+ */
+export function defaultPdpUrl(grantEndpoint: string): string {
+  let url: URL;
+  try {
+    url = new URL(grantEndpoint);
+  } catch {
+    return '';
+  }
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || !url.hostname) return '';
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (parts[0] === 'realm' && parts[1]) return `${url.origin}/realm/${parts[1]}`;
+  return url.origin;
+}
+
+/**
+ * The id iya-sts's PIP resolves: `uid` from the `account` identifier, else
+ * the assertion's `username` claim, else `preferred_username`, else `sub`.
+ * Empty values are skipped until `sub`, which is kept even when empty.
+ */
+export function subjectId(person: Person): string {
+  if (person.uid) return person.uid;
+  const username = person.claims?.username;
+  if (typeof username === 'string' && username) return username;
+  if (person.preferredUsername) return person.preferredUsername;
+  return person.sub ?? '';
+}
+
+/** The claims the PEP may send, plus `acr` and `amr` from the person when the claims lack them. */
+export function subjectProperties(person: Person): Record<string, unknown> {
+  const properties: Record<string, unknown> = { ...(person.claims ?? {}) };
+  if (person.acr && properties.acr === undefined) properties.acr = person.acr;
+  if (person.amr?.length && properties.amr === undefined) properties.amr = [...person.amr];
+  return properties;
+}
+
+export function failureText(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const detail = (err as { detail?: unknown }).detail;
+    if (typeof detail === 'function') {
+      const text = detail.call(err);
+      if (typeof text === 'string' && text.trim()) return text;
+    }
+    if (typeof detail === 'string' && detail.trim()) return detail;
+  }
+  const message = err instanceof Error ? err.message : '';
+  return message.trim() || 'the PEP could not decide';
+}
+
+/** The package, or undefined when it is not installed. */
+export function loadIyaPep(): IyaPepModule | undefined {
+  try {
+    return createRequire(import.meta.url)('iya-pep') as IyaPepModule;
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') return undefined;
+    throw err;
+  }
+}
+
+function modeNameOf(mode: unknown): string {
+  if (mode && typeof mode === 'object' && typeof (mode as { asString?: unknown }).asString === 'function') {
+    return String((mode as { asString: () => string }).asString()).toLowerCase();
+  }
+  return typeof mode === 'string' ? mode.toLowerCase() : '';
+}
+
+/** `local`, or `central` with a Permit cache: the receiver asks for policy-change events. */
+export function wantsEvents(pep: EmbeddedPep): boolean {
+  const config = pep.config();
+  const cache = Number(config.permitCacheMs ?? config.permit_cache_ms ?? 0);
+  return modeNameOf(config.mode) === 'local' || cache > 0;
+}
+
+export function applicationOf(pep: EmbeddedPep): string {
+  return String(pep.config().application ?? '');
+}
+
+/** `requested`, `excluded`, `down`, or `none`, from the engine's stream value. */
+export function streamName(value: unknown): string {
+  if (value && typeof value === 'object' && typeof (value as { asString?: unknown }).asString === 'function') {
+    return String((value as { asString: () => string }).asString()).toLowerCase();
+  }
+  return typeof value === 'string' ? value.toLowerCase() : '';
+}
+
+function clientPublicJwk(key: ClientKey): Record<string, unknown> | undefined {
+  if (key.jwk) return { ...key.jwk };
+  try {
+    return createPublicKey(key.privateKey).export({ format: 'jwk' }) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+function thumbprintOf(pkg: IyaPepModule, jwk: Record<string, unknown>): string | undefined {
+  try {
+    if (typeof pkg.jwkThumbprint === 'function') return pkg.jwkThumbprint(jwk);
+    if (typeof pkg.SigningKey?.jwkThumbprint === 'function') return pkg.SigningKey.jwkThumbprint(jwk);
+    return jwkThumbprint(jwk as { kty: string; crv?: string; x?: string; y?: string; n?: string; e?: string });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Builds the PEP from the configuration's `pep` section. Checks that its
+ * key is not the client instance key. Sends nothing; {@link GnapClient.create}
+ * starts it.
+ */
+export function buildEmbeddedPep(
+  section: Record<string, unknown>,
+  grantEndpoint: string,
+  application: string,
+  signals: boolean,
+  tlsCa: string | undefined,
+  baseDir: string,
+  clientKey: ClientKey,
+): EmbeddedPep {
+  const pkg = loadIyaPep();
+  if (!pkg?.PepConfig?.fromJson || !pkg.Pep?.create) throw new GnapError('config', MISSING_PACKAGE);
+  const map: Record<string, unknown> = { ...section };
+  if (!Object.hasOwn(map, 'signals')) map.signals = signals;
+  if (!Object.hasOwn(map, 'tlsCa') && tlsCa?.includes('-----BEGIN')) map.tlsCa = tlsCa;
+  if (typeof map.assertionKey === 'string' && map.assertionKey && !isAbsolute(map.assertionKey)) {
+    map.assertionKey = resolve(baseDir || '.', map.assertionKey);
+  }
+  let config: unknown;
+  try {
+    config = pkg.PepConfig.fromJson(map, defaultPdpUrl(grantEndpoint), application);
+  } catch (err) {
+    throw new GnapError('config', failureText(err), { cause: err });
+  }
+  let pep: EmbeddedPep;
+  try {
+    pep = pkg.Pep.create(config);
+  } catch (err) {
+    throw new GnapError('config', failureText(err), { cause: err });
+  }
+  const jwk = clientPublicJwk(clientKey);
+  const clientThumb = jwk ? thumbprintOf(pkg, jwk) : undefined;
+  let pepThumb = '';
+  try {
+    pepThumb = pep.keyThumbprint() ?? '';
+  } catch {
+    pepThumb = '';
+  }
+  if (clientThumb && pepThumb && clientThumb === pepThumb) throw new GnapError('config', SAME_KEY);
+  return pep;
+}
+
+/** The engine's access, from the plain request the caller passed. */
+export function engineAccess(pkg: IyaPepModule, access: AccessRequest): unknown {
+  const made = typeof pkg.Access?.of === 'function'
+    ? pkg.Access.of(access.action, access.resourceType, access.resourceId)
+    : { action: access.action, resourceType: access.resourceType, resourceId: access.resourceId };
+  if (made && typeof made === 'object') {
+    const obj = made as Record<string, unknown>;
+    if (access.actionProperties) {
+      obj.actionProperties = access.actionProperties;
+      obj.action_properties = access.actionProperties;
+    }
+    if (access.resourceProperties) {
+      obj.resourceProperties = access.resourceProperties;
+      obj.resource_properties = access.resourceProperties;
+    }
+    if (access.context) obj.context = access.context;
+  }
+  return made;
+}
+
+/** The engine's subject for a person. */
+export function engineSubject(pkg: IyaPepModule, person: Person): unknown {
+  const id = subjectId(person);
+  const properties = subjectProperties(person);
+  return typeof pkg.Subject?.user === 'function' ? pkg.Subject.user(id, properties) : { kind: 'user', id, properties };
+}
+
+function listOf(value: unknown): readonly unknown[] {
+  if (typeof value === 'function') return listOf(value());
+  return Array.isArray(value) ? value : [];
+}
+
+/** Normalises an engine decision. A non-permit is always HTTP 403. */
+export function viewOf(decision: unknown): DecisionView {
+  if (!decision || typeof decision !== 'object') return unavailable('the PEP could not decide');
+  const rawKind = (decision as { kind?: unknown }).kind;
+  const kindText = String(typeof rawKind === 'function' ? rawKind.call(decision) : rawKind ?? '').toLowerCase();
+  const whyOf = (decision as { why?: unknown }).why;
+  const why = String(typeof whyOf === 'function' ? whyOf.call(decision) : whyOf ?? '');
+  if (kindText.includes('permit')) {
+    return new DecisionView('permit', '', listOf((decision as { obligations?: unknown }).obligations), listOf((decision as { advice?: unknown }).advice));
+  }
+  if (kindText.includes('unavailable')) return new DecisionView('unavailable', why || 'the PEP could not decide');
+  if (kindText.includes('deny')) return new DecisionView('deny', why);
+  return unavailable(why || 'the PEP could not decide');
+}
+
+/** What `GET /live-status` reports. Counts and policy versions, no credential. */
+export function pepLiveStatus(pep: EmbeddedPep | undefined): Record<string, unknown> | undefined {
+  if (!pep) return undefined;
+  let status: Record<string, unknown> = {};
+  try {
+    status = pep.status() ?? {};
+  } catch (err) {
+    return { registered: false, holdsPolicy: false, mode: modeNameOf(pep.config().mode) || 'local', lastError: failureText(err) };
+  }
+  const pick = (...names: string[]) => {
+    for (const name of names) if (status[name] !== undefined && status[name] !== null) return status[name];
+    return undefined;
+  };
+  const mode = modeNameOf(pick('mode')) || modeNameOf(pep.config().mode) || 'local';
+  return {
+    name: String(pick('name') ?? ''),
+    mode,
+    application: String(pick('application') ?? applicationOf(pep)),
+    registered: Boolean(pick('registered')),
+    running: Boolean(pick('running')),
+    holdsPolicy: Boolean(pick('holdsPolicy', 'holds_policy')),
+    policyCount: Number(pick('policyCount', 'policy_count') ?? 0),
+    syncToken: String(pick('syncToken', 'sync_token') ?? ''),
+    eventsReceived: Number(pick('eventsReceived', 'events_received') ?? 0),
+    eventStream: streamName(pick('eventStream', 'event_stream')),
+    lastError: String(pick('lastError', 'last_error') ?? ''),
+  };
+}
+
+/** The value `setEventStream` is given: the package's constant when it has one, else the name. */
+export function eventStreamValue(state: 'requested' | 'excluded' | 'down'): unknown {
+  const pkg = loadIyaPep();
+  const named = pkg?.EventStream?.[state.toUpperCase()];
+  return named === undefined ? state : named;
+}

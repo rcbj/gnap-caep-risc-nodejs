@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 #
 # The demo app's image. The library is compiled in the first stage; the second holds only what runs:
-# the compiled library and the demo, whose server.ts Node runs as it is. There is no runtime dependency.
+# the compiled library and the demo, whose server.ts Node runs as it is. iya-pep is the only runtime
+# dependency, and the library loads it only when a pep section is present.
 # The listener CA trust chain IS in the image: tlsCa's file, demo/generated/idp-ca.pem, which the
 # install script (scripts/configure-iya-sts.ts) wrote before the build. The client key and its
 # certificate are NOT: they are mounted at /app/demo/generated (docker-compose.yml). At start, the
@@ -20,6 +21,8 @@ RUN npm run build -w packages/gnap-caep-risc-nodejs
 # The setup script and the key generator, run from their TypeScript sources. scripts/live_iya_sts.py
 # runs configure-iya-sts.ts and generate-key in this image, not on the host. `--target tools`.
 FROM build AS tools
+# openssl issues the PEP key and opens a realm-issued GNAP client key. The test stage inherits it.
+RUN apk add --no-cache openssl
 COPY VERSION ./
 COPY scripts scripts
 COPY demo/gnap.json demo/server.ts demo/uid-claim.ts demo/
@@ -31,6 +34,13 @@ FROM tools AS test
 RUN apk add --no-cache openssl
 COPY packages/gnap-caep-risc-nodejs/test packages/gnap-caep-risc-nodejs/test
 RUN npm test && node scripts/version.mjs --check-manifests
+
+# The browser of scripts/live_iya_sts.py --ui. Only that run builds this stage.
+FROM mcr.microsoft.com/playwright/python:v1.49.0-noble AS ui-browser
+RUN pip3 install --no-cache-dir --break-system-packages playwright==1.49.0
+WORKDIR /ui
+COPY scripts/live_ui_browser.py live_ui_browser.py
+CMD ["python3", "/ui/live_ui_browser.py"]
 
 FROM node:26.12.1-alpine
 ENV NODE_ENV=production

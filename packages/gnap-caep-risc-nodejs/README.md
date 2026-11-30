@@ -1,6 +1,6 @@
 # gnap-caep-risc-nodejs
 
-A server-side [GNAP](https://www.rfc-editor.org/rfc/rfc9635) client for a traditional Node.js web application, and a CAEP and RISC Shared Signals receiver. TypeScript, usable from JavaScript, no runtime dependency.
+A server-side [GNAP](https://www.rfc-editor.org/rfc/rfc9635) client for a traditional Node.js web application, and a CAEP and RISC Shared Signals receiver. TypeScript, usable from JavaScript. [iya-pep](https://github.com/rcbj/iya-pep-nodejs) is the only runtime dependency, loaded only when a `pep` section is present.
 
 The overlapping configuration names match [gnap-caep-js](https://github.com/rcbj/gnap-caep-js). That library runs in a browser and sends a `class_id`. This one holds the private key, registers it, and proves it with mutual TLS, an HTTP message signature, or a detached JWS.
 
@@ -44,6 +44,8 @@ The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling 
 | `transactionTtlSec` | How long a pending interaction is kept. Default 600. |
 | `ssf.transmitter` | The transmitter's issuer. Not used when `signals` is false. |
 | `ssf.pollIntervalMs` | Pause between polls when nothing else is waiting. The receiver's own default is 5000. |
+| `ssf.addSubjects` | Add Subject at sign-in and Remove Subject when the last sign-in for that subject ends. Default `true`. A non-boolean is refused when a transmitter is configured. Not sent when signals are off. |
+| `pep` | Embedded remote PEP. Absent means off. `mode` omitted is `local`. The PDP URL is the grant endpoint's realm. See [the remote PEP guide](../../docs/remote-pep.md). |
 
 `signals` defaults to on. Omitted is the same as `true`, and the resolved configuration leaves the flag out. `signals: false` turns CAEP and RISC off. It drops the rights `ssf.read` and `ssf.manage` (a string is trimmed first; an object is dropped only when `type` is exactly one of those two) and does not fill `ssf`, so the client does not require transmitter metadata and does not fetch `/.well-known/ssf-configuration`. The grant's subject request is unchanged. If those two were the only rights, set `access` to a right the authorization server grants. The resolved configuration includes `signals: false` only in that case. Callers test `config.signals !== false`.
 

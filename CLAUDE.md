@@ -1,6 +1,6 @@
 # gnap-caep-risc-nodejs
 
-A server-side GNAP client (RFC 9635) for a traditional Node.js application, and a CAEP and RISC receiver on one Shared Signals poll stream. It is TypeScript, usable from JavaScript, and has no runtime dependency. The key is registered and proved by mutual TLS, an HTTP message signature, or a detached JWS. Tokens are key-bound.
+A server-side GNAP client (RFC 9635) for a traditional Node.js application, and a CAEP and RISC receiver on one Shared Signals poll stream. It is TypeScript, usable from JavaScript. iya-pep is the only runtime dependency, and the library loads it only when a `pep` section is present. The key is registered and proved by mutual TLS, an HTTP message signature, or a detached JWS. Tokens are key-bound.
 
 The browser library is [gnap-caep-js](https://github.com/rcbj/gnap-caep-js) (published as `gnap-caep-client`). That one sends a `class_id` because a page cannot hold the private key. This one holds the key.
 
