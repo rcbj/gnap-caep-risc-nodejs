@@ -9,7 +9,7 @@
 # certificate are NOT: they are mounted at /app/demo/generated (docker-compose.yml). At start, the
 # entrypoint refreshes the chain into the file tlsCa names, unless TLS_CA_REFRESH=0.
 # 24.22.1: the 21 October 2026 security release, which fixes HTTP2Shell / Node2Shell (CVE-2026-111497).
-FROM node:26.12.1-alpine AS build
+FROM node:26.13.1-alpine AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/gnap-caep-risc-nodejs/package.json packages/gnap-caep-risc-nodejs/
@@ -44,13 +44,13 @@ COPY demo/public demo/public
 RUN npm test && node scripts/version.mjs --check-manifests
 
 # The browser of scripts/live_iya_sts.py --ui. Only that run builds this stage.
-FROM mcr.microsoft.com/playwright/python:v1.49.0-noble AS ui-browser
+FROM mcr.microsoft.com/playwright/python:v1.65.2-noble AS ui-browser
 RUN pip3 install --no-cache-dir --break-system-packages playwright==1.49.0
 WORKDIR /ui
 COPY scripts/live_ui_browser.py live_ui_browser.py
 CMD ["python3", "/ui/live_ui_browser.py"]
 
-FROM node:26.12.1-alpine
+FROM node:26.13.1-alpine
 ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json package-lock.json ./
