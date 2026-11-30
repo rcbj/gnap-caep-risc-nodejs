@@ -16,8 +16,12 @@
 //   Rust library's `pep` feature is optional and pinned. It is loaded only
 //   when a `pep` section is present; a `pep` section without it is refused.
 //   Only types are imported statically, and they are erased at runtime.
-// - A decision is the package's own `Decision`, re-exported, as every Rust
-//   library re-exports `iya_pep::Decision`.
+// - A decision is the package's own `Decision` instance, as every Rust
+//   library re-exports `iya_pep::Decision`. Its TYPE is declared here, member
+//   for member, instead of re-exported: a published declaration that imports
+//   an optional peer fails a caller's type check when the peer is not
+//   installed. `PackageShapes` below makes the build fail if the package's
+//   `Decision`, `Obligation` or exports stop fitting these declarations.
 
 import { createPublicKey } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -25,9 +29,29 @@ import { isAbsolute, resolve } from 'node:path';
 import { GnapError } from './errors.ts';
 import type { ClientKey } from './keys.ts';
 import type { Person } from './subject.ts';
-import type { Decision } from 'iya-pep';
+import type * as IyaPep from 'iya-pep';
 
-export type { Decision, Obligation } from 'iya-pep';
+/** An obligation or advice the application must act on: iya-pep's `Obligation`. */
+export interface Obligation {
+  id: string;
+  /** The Obligations Profile type, or `custom`; for an XACML advice, its id. */
+  kind: string;
+  properties: { [key: string]: unknown };
+}
+
+/**
+ * The decision: iya-pep's `Decision`, which `decide` returns. `kind` is
+ * `Permit`, `Deny` or `Unavailable`. `httpStatus()` is 200 only for a
+ * Permit and 403 for a Deny and for Unavailable.
+ */
+export interface Decision {
+  readonly kind: 'Permit' | 'Deny' | 'Unavailable';
+  readonly obligations: Obligation[];
+  readonly advice: Obligation[];
+  readonly why: string;
+  isPermit(): boolean;
+  httpStatus(): number;
+}
 
 /** The Shared Signals event that says this application's policies changed. */
 export const POLICIES_CHANGED_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
@@ -75,8 +99,39 @@ export interface EmbeddedPep {
   status(): Record<string, unknown>;
 }
 
-/** The package's exports, as a type only. */
-type IyaPepModule = typeof import('iya-pep');
+/** JSON, as iya-pep types it. */
+type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+type JsonMap = { [key: string]: Json };
+
+/** The slice of iya-pep's exports this library calls. */
+interface IyaPepModule {
+  fromJson: (section: Json, defaultPdpUrl: string, defaultApplication: string) => unknown;
+  create: (config: never) => unknown;
+  user: (id: string, properties: JsonMap) => unknown;
+  access: (action: string, resourceType: string, resourceId: string) => {
+    actionProperties: JsonMap; resourceProperties: JsonMap; context: JsonMap;
+  };
+  jwkThumbprint: (jwk: JsonMap) => string | undefined;
+  Decision: Function & {
+    prototype: Decision;
+    deny(why: string): Decision;
+    unavailable(why: string): Decision;
+  };
+}
+
+/**
+ * Fails the build when the package no longer fits the declarations above
+ * (iya-pep is a development dependency, so the build always has it). Not
+ * exported, so no published declaration names iya-pep.
+ */
+type Fits<A, B> = [A] extends [B] ? true : false;
+type PackageShapes = [
+  Fits<IyaPep.Decision, Decision>,
+  Fits<IyaPep.Obligation, Obligation>,
+  Fits<typeof IyaPep, IyaPepModule>,
+];
+const packageShapes: PackageShapes = [true, true, true];
+void packageShapes;
 
 /** `config` is a field on iya-pep's Pep and a function on a stand-in. */
 function readSettings(pep: EmbeddedPep): PepSettings {
@@ -220,7 +275,7 @@ function clientPublicJwk(key: ClientKey): Record<string, unknown> | undefined {
 
 function thumbprintOf(pkg: IyaPepModule, jwk: Record<string, unknown>): string | undefined {
   try {
-    return pkg.jwkThumbprint(jwk as Parameters<IyaPepModule['jwkThumbprint']>[0]);
+    return pkg.jwkThumbprint(jwk as JsonMap);
   } catch {
     return undefined;
   }
@@ -252,13 +307,13 @@ export function buildEmbeddedPep(
   }
   let config: unknown;
   try {
-    config = pkg.fromJson(map as Parameters<IyaPepModule['fromJson']>[0], defaultPdpUrl(grantEndpoint), application);
+    config = pkg.fromJson(map as JsonMap, defaultPdpUrl(grantEndpoint), application);
   } catch (err) {
     throw new GnapError('config', failureText(err), { cause: err });
   }
   let pep: EmbeddedPep;
   try {
-    pep = pkg.create(config as ReturnType<IyaPepModule['fromJson']>) as unknown as EmbeddedPep;
+    pep = pkg.create(config as never) as EmbeddedPep;
   } catch (err) {
     throw new GnapError('config', failureText(err), { cause: err });
   }
@@ -324,10 +379,8 @@ function holdUntilStarted(raw: EmbeddedPep): EmbeddedPep {
   };
 }
 
-type JsonMap = NonNullable<Parameters<IyaPepModule['user']>[1]>;
-
 /** The engine's access, from the plain request the caller passed. */
-export function engineAccess(pkg: IyaPepModule, access: AccessRequest): ReturnType<IyaPepModule['access']> {
+export function engineAccess(pkg: IyaPepModule, access: AccessRequest): unknown {
   const made = pkg.access(access.action, access.resourceType, access.resourceId);
   if (access.actionProperties) made.actionProperties = { ...access.actionProperties } as JsonMap;
   if (access.resourceProperties) made.resourceProperties = { ...access.resourceProperties } as JsonMap;
@@ -336,7 +389,7 @@ export function engineAccess(pkg: IyaPepModule, access: AccessRequest): ReturnTy
 }
 
 /** The engine's subject for a person. */
-export function engineSubject(pkg: IyaPepModule, person: Person): ReturnType<IyaPepModule['user']> {
+export function engineSubject(pkg: IyaPepModule, person: Person): unknown {
   return pkg.user(subjectId(person), subjectProperties(person) as JsonMap);
 }
 
@@ -345,7 +398,7 @@ export function engineSubject(pkg: IyaPepModule, person: Person): ReturnType<Iya
  * stand-in that answered badly) is Unavailable: a non-permit is HTTP 403.
  */
 export function decisionOf(pkg: IyaPepModule, decision: unknown): Decision {
-  if (decision instanceof pkg.Decision) return decision;
+  if (decision instanceof pkg.Decision) return decision as Decision;
   return pkg.Decision.unavailable('the PEP could not decide');
 }
 

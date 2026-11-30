@@ -137,7 +137,7 @@ if (decision.isPermit()) serve(decision.obligations);
 else forbidden(status, decision.why);
 ```
 
-**The decision is `iya-pep`'s `Decision`**, re-exported as a type (`import type { Decision } from 'gnap-caep-risc-nodejs'`), as every Rust library re-exports `iya_pep::Decision`. `kind` is `Permit`, `Deny` or `Unavailable`; `why`, `obligations` and `advice` are properties; `isPermit()` and `httpStatus()` are methods. `DecisionView` is the same type under this library's earlier name. When the package is not installed (and so no `pep` section is configured), the Unavailable and Deny answers have the same shape.
+**The decision is `iya-pep`'s `Decision`**: the value `decide` returns is the package's own, as every Rust library re-exports `iya_pep::Decision`. Its type is exported as `Decision` (`import type { Decision } from 'gnap-caep-risc-nodejs'`), declared member for member rather than re-exported from `iya-pep`, so an application without the package still type-checks; the build fails if the two ever differ. `kind` is `Permit`, `Deny` or `Unavailable`; `why`, `obligations` and `advice` are properties; `isPermit()` and `httpStatus()` are methods. `DecisionView` is the same type under this library's earlier name. When the package is not installed (and so no `pep` section is configured), the Unavailable and Deny answers have the same shape.
 
 `decide(person, access)` is the same question for a `Person` you already hold. Neither call throws. No `pep` section is Unavailable (`no pep section is configured`).
 
