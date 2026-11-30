@@ -53,13 +53,13 @@ The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling 
 
 ## Grant
 
-`requestGrant({ access, user, expectedSub, context, subject })` returns `{ redirectUrl, pending }` or `{ grant }` when the server issues the token immediately. Keep `pending.id` with the browser. The continuation token stays here.
+`requestGrant({ access, user, expectedSub, context, subject, interact })` returns `{ redirectUrl, pending }` or `{ grant }` when the server issues the token immediately. Keep `pending.id` with the browser. The continuation token stays here. `{ interact: false, subject: false }` asks for a client-only grant (RFC 9635 section 1.6.2): the application acting as itself, which is what a Shared Signals receiver should poll with.
 
-`finishRedirect(query, { allowedIds })` completes a redirect. `allowedIds` is required. An id that is not in it does not consume the pending. The hash is single use and compared in constant time. A front-channel token (`access_token`, `id_token`, `token`, `value`, `continue`, `refresh_token`) is refused. Duplicate query parameters are refused.
+`finishRedirect(query, { allowedIds })` completes a redirect. The result names the `pendingId` it consumed, so a caller can drop only that id from its cookie and leave another tab's sign-in pending. `allowedIds` is required. An id that is not in it does not consume the pending. The hash is single use and compared in constant time. A front-channel token (`access_token`, `id_token`, `token`, `value`, `continue`, `refresh_token`) is refused. Duplicate query parameters are refused.
 
 `finishPush(body)` completes `{ hash, interact_ref }` posted by the authorization server. The hash is the authenticator; there is no `allowedIds`.
 
-`authorizationHeaders(grant, { method, url, body })` returns `Authorization: GNAP` and the proof headers. Pass the exact body that will be sent. `call` sends that request. `rotate` posts to the manage URI. `revoke` deletes the continuation URI. `ensureFresh` rotates when `expiresAt` is within 60 seconds or already past.
+`authorizationHeaders(grant, { method, url, body })` returns `Authorization: GNAP` and the proof headers. Pass the exact body that will be sent. `call` sends that request. `rotate` posts to the manage URI; concurrent calls for one grant share one request, and a later call with the grant already rotated returns the new grant without spending the old management token again. `revoke` deletes the continuation URI. `ensureFresh` rotates when `expiresAt` is within 60 seconds or already past.
 
 `tls()` is `ca`, and for mutual TLS the certificate and the PKCS#8 key. `security` describes the posture. `instanceId` is set from the first response that carries one.
 
@@ -78,6 +78,20 @@ An `id_token` assertion is verified against the issuer's JWKS: `iss` equals `idT
 With `signals` left on, `SignalsReceiver` polls one stream. `signals: false` does not start it and does not contact a transmitter. `SignalsReceiver` stays exported for a caller that builds one itself. `headers` receives `{ method, url, body }` so the proof covers the body. `track` / `untrack` maintain the session index. `on(type, handler)` and `on('*')` see each verified event. `endOn` defaults to session-revoked, account-disabled, account-purged, credential-compromise, and sessions-revoked. `verify(state)` asks for a verification event.
 
 `EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`, `DEFAULT_EVENTS_REQUESTED`, and `DEFAULT_ENDING_EVENTS` are the event URIs. `MemorySessionIndex` is the default index. `trackedFromPerson` builds a row from a GNAP subject.
+
+## Several users at once
+
+Node runs one request at a time on one thread, but every `await` lets another request in, so the races are between awaits. The contract:
+
+- **One `GnapClient` per application, shared by every request.** Its pending grants, used finish hashes, issuer keys, revoked continuations and rotations are this process's, and each is safe to use from concurrent requests. A finish hash is consumed before the first await, so of any number of callbacks carrying one hash exactly one continues the grant. The ID token JWKS is fetched once for concurrent first sign-ins. `rotate` and `ensureFresh` are single-flight per management handle.
+- **A `Grant` belongs to one person's session**, never to process-wide "latest" or "current" state. Keep it in that person's session. After `ensureFresh`, store the result only if the session still holds the grant you passed, so an older answer never replaces a newer one.
+- **Rotation coordination is per process.** Two processes that hold one grant (a shared session store behind a load balancer) can each rotate it; coordinate that in the store, or keep each grant in one process.
+- **One `SignalsReceiver` per application, shared.** `track` and `untrack` may be called from concurrent requests: Add Subject and Remove Subject for one subject are queued, and each looks at who is still tracked when it runs, so a sign-in and a sign-out racing for one person leave the subject on the stream exactly when somebody is still signed in. A failed Add Subject is retried before the next poll. Sessions tracked before `start()` finishes get their Add Subject during it. Concurrent `start()` calls share one start; `stop()` ends the poll loop even with a poll in flight, a later `start()` begins one new loop, and a `stop()` during a start makes that start reject. `pollOnce()` joins a poll already in flight.
+- **Poll the stream with the application's own grant**, a client-only one, never a person's. A person's grant ends when they sign out or are revoked.
+- **`MemorySessionIndex` is one process's memory.** An application with several processes gives each the same `SessionIndex` implementation over a shared store; that store must make `add`, `remove` and the lookups safe under concurrent use.
+- An ending event ends only the sessions whose provider session, person or email the event names.
+
+`test/concurrency.test.ts` and the repository's `scripts/demo-concurrency.test.ts` hold this contract.
 
 ## Key generation
 

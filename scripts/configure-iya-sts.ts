@@ -8,7 +8,8 @@
  *      The management calls below do not use that file: they skip verification;
  *   2. the application, in the realm the grant endpoint names: kind gnap-client, protocol gnap, the
  *      public key from the configuration (mutual TLS sends the certificate as PEM), the finish URI,
- *      redirect as the only start mode, gnapBearerTokens FALSE, and oauthAllowedScope from `access`.
+ *      redirect as the only start mode, gnapBearerTokens FALSE, gnapSkipInteraction TRUE (the stream is
+ *      polled with the application's own client-only grant), and oauthAllowedScope from `access`.
  *      A re-run does not send the key again. No class_id and no browser origin;
  *   3. membership of SSF_READ and SSF_MANAGE for whichever of ssf.read and ssf.manage `access` names,
  *      and authn.multipleAccounts so one browser can hold several people. `signals: false` ignores
@@ -259,6 +260,9 @@ export function applicationFields(files: DemoFiles, keyJson: string, includeKey:
     gnapFinishUri: [files.finishUri],
     gnapInteractionStartModes: files.interactionStart,
     gnapBearerTokens: 'FALSE',
+    // The Shared Signals stream is polled with the application's own client-only grant, never a
+    // person's: iya-sts issues one without interaction only to an application marked this way.
+    gnapSkipInteraction: 'TRUE',
     ...(files.displayUri ? { gnapDisplayUri: files.displayUri } : {}),
     oauthAllowedScope: files.scopes,
   };

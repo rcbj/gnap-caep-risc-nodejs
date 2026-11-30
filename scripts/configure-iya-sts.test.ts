@@ -67,6 +67,7 @@ describe('configure-iya-sts', () => {
     assert.deepEqual(body.fields.gnapFinishUri, ['http://localhost:3000/callback']);
     assert.deepEqual(body.fields.gnapInteractionStartModes, ['redirect']);
     assert.equal(body.fields.gnapBearerTokens, 'FALSE');
+    assert.equal(body.fields.gnapSkipInteraction, 'TRUE');
     assert.equal(body.fields.gnapDisplayUri, 'http://localhost:3000/');
     assert.deepEqual(body.fields.oauthAllowedScope, files.scopes);
     const text = JSON.stringify(body);
