@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 #
 # The demo app's image. The library is compiled in the first stage; the second holds only what runs:
-# the compiled library and the demo, whose server.ts Node runs as it is. iya-pep is the only runtime
-# dependency, and the library loads it only when a pep section is present.
+# the compiled library and the demo, whose server.ts Node runs as it is. iya-pep is an optional peer
+# dependency of the library, pinned to one commit; the demo depends on it, so the image has it. The
+# library loads it only when a pep section is present.
 # The listener CA trust chain IS in the image: tlsCa's file, demo/generated/idp-ca.pem, which the
 # install script (scripts/configure-iya-sts.ts) wrote before the build. The client key and its
 # certificate are NOT: they are mounted at /app/demo/generated (docker-compose.yml). At start, the
@@ -14,13 +15,14 @@ COPY package.json package-lock.json ./
 COPY packages/gnap-caep-risc-nodejs/package.json packages/gnap-caep-risc-nodejs/
 COPY demo/package.json demo/
 RUN npm ci --workspaces --include-workspace-root --ignore-scripts
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names
+# (the one package.json pins), and the demo stage copies dist alone; no other package's install
+# scripts run. Before the library's build, whose tsc reads iya-pep's types.
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 COPY packages/gnap-caep-risc-nodejs/tsconfig.json packages/gnap-caep-risc-nodejs/
 COPY packages/gnap-caep-risc-nodejs/src packages/gnap-caep-risc-nodejs/src
 RUN npm run build -w packages/gnap-caep-risc-nodejs
-# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
-# and the demo stage copies dist alone; no other package's install scripts run.
-COPY scripts/ensure-iya-pep.mjs scripts/
-RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 # The setup script and the key generator, run from their TypeScript sources. scripts/live_iya_sts.py
 # runs configure-iya-sts.ts and generate-key in this image, not on the host. `--target tools`.

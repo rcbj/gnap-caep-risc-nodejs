@@ -1,6 +1,6 @@
 # gnap-caep-risc-nodejs
 
-A server-side [GNAP](https://www.rfc-editor.org/rfc/rfc9635) client for a traditional Node.js web application, and a CAEP and RISC Shared Signals receiver. TypeScript, usable from JavaScript. [iya-pep](https://github.com/rcbj/iya-pep-nodejs) is the only runtime dependency, loaded only when a `pep` section is present.
+A server-side [GNAP](https://www.rfc-editor.org/rfc/rfc9635) client for a traditional Node.js web application, and a CAEP and RISC Shared Signals receiver. TypeScript, usable from JavaScript. No runtime dependency. The embedded PEP, [iya-pep](https://github.com/rcbj/iya-pep-nodejs), is an optional peer dependency pinned to one commit (`npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34` enables it), loaded only when a `pep` section is present; a `pep` section without it is refused.
 
 The overlapping configuration names match [gnap-caep-js](https://github.com/rcbj/gnap-caep-js). That library runs in a browser and sends a `class_id`. This one holds the private key, registers it, and proves it with mutual TLS, an HTTP message signature, or a detached JWS.
 

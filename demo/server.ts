@@ -41,7 +41,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  DecisionView, EVENT, GnapClient, GnapError, SignalsReceiver, trackedFromPerson,
+  EVENT, GnapClient, GnapError, SignalsReceiver, trackedFromPerson, type Decision,
   type Grant, type Person, type SignalEvent,
 } from 'gnap-caep-risc-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
@@ -549,13 +549,18 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+/** Unavailable, in the shape of iya-pep's Decision, for when the client did not load. A non-permit is 403. */
+function noClient(why: string): Decision {
+  return { kind: 'Unavailable', obligations: [], advice: [], why, isPermit: () => false, httpStatus: () => 403 } as unknown as Decision;
+}
+
 async function protect(
   req: IncomingMessage,
   res: ServerResponse,
   action: string,
   resourceType: string,
   resourceId: string,
-  draw: (decision: DecisionView) => { title: string; body: string },
+  draw: (decision: Decision) => { title: string; body: string },
 ): Promise<void> {
   const first = accountsOf(req)[0];
   if (!first) {
@@ -566,7 +571,7 @@ async function protect(
   const gnap = tryClient();
   const decision = gnap
     ? await gnap.decideGrant(first.session.grant, { action, resourceType, resourceId })
-    : new DecisionView('unavailable', gnapError || 'the client did not load');
+    : noClient(gnapError || 'the client did not load');
   const drawn = draw(decision);
   return send(res, decision.httpStatus(), page(drawn.title, drawn.body, signedInChrome(first.session.person)));
 }
@@ -602,7 +607,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       if (decision.isPermit()) {
         return { title: 'Attribute-protected', body: `<h1>Allowed</h1><p class="notice">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>${what}` };
       }
-      if (decision.kind === 'deny') {
+      if (decision.kind === 'Deny') {
         return { title: 'Forbidden', body: `<h1>Not allowed</h1><p class="problem">The PEP denied it: ${esc(decision.why)}</p>${what}` };
       }
       return { title: 'No decision', body: `<h1>No decision</h1><p class="problem">The PEP could not decide: ${esc(decision.why)}</p>${what}` };
@@ -616,7 +621,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       if (decision.isPermit()) {
         return { title: 'Order', body: `<h1>Order ${esc(id)}</h1><p>The PEP permitted <code>${esc(action)}</code>.</p>` };
       }
-      if (decision.kind === 'deny') {
+      if (decision.kind === 'Deny') {
         return { title: 'Forbidden', body: `<h1>Not allowed</h1><p>The PEP denied <code>${esc(action)}</code> on order ${esc(id)}: ${esc(decision.why)}</p>` };
       }
       return { title: 'No decision', body: `<h1>No decision</h1><p>The PEP could not decide: ${esc(decision.why)}</p>` };
