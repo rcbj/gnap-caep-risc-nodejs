@@ -39,6 +39,8 @@ FROM tools AS test
 # One test makes a throwaway certificate with the openssl command, which Alpine does not ship.
 RUN apk add --no-cache openssl
 COPY packages/gnap-caep-risc-nodejs/test packages/gnap-caep-risc-nodejs/test
+# scripts/demo-concurrency.test.ts runs demo/server.ts, which serves these.
+COPY demo/public demo/public
 RUN npm test && node scripts/version.mjs --check-manifests
 
 # The browser of scripts/live_iya_sts.py --ui. Only that run builds this stage.
