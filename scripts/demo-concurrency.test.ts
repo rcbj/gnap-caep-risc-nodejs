@@ -254,6 +254,35 @@ describe('concurrency: the demo with several users', { concurrency: 1 }, () => {
     assert.equal(tracked('victor'), false, 'and the refused person has no session to track');
   });
 
+  it('keeps one account when two direct grants finish at once in a new browser, and nothing of the other', async () => {
+    for (let round = 0; round < 4; round += 1) {
+      const subs = [`uma${round}`, `vic${round}`];
+      stub.directGrants.push(...subs);
+      const b = new Browser(base);
+      // Both start with the same (empty) cookies, as two tabs of one new browser opened together.
+      const cookie = b.header('/login');
+      const logins = await Promise.all(subs.map(() => fetch(`${base}/login`, { redirect: 'manual', headers: { cookie } })));
+      assert.equal(stub.directGrants.length, 0, 'both were granted with no interaction');
+      for (const l of logins) assert.equal(l.status, 303, log);
+      // The browser applies the two responses in either order, then follows both redirects at once.
+      for (const i of round % 2 ? [1, 0] : [0, 1]) b.take(logins[i]!);
+      const next = b.header('/callback');
+      const followed = await Promise.all(logins.map((l) =>
+        fetch(base + l.headers.get('location')!, { redirect: 'manual', headers: { cookie: next } })));
+      for (const r of followed) b.take(r);
+      const kept = await subjectOf(b);
+      const keptAt = subs.indexOf(kept ?? '');
+      assert.ok(keptAt >= 0, `round ${round}: one of them is signed in here: ${kept}`);
+      const account = (await b.get('/', 'GET', false)).headers.get('location') ?? '';
+      const shown = await (await b.get(account, 'GET', false)).text();
+      assert.match(shown, new RegExp(`>${kept}<`));
+      assert.doesNotMatch(shown, new RegExp(`>${subs[1 - keptAt]}<`), `round ${round}: the other person is not in the account list`);
+      await untilTracked(subs[keptAt]!);
+      assert.equal(tracked(subs[1 - keptAt]!), false, `round ${round}: the other person is not tracked`);
+      assert.doesNotMatch(log, new RegExp(`signed in ${subs[1 - keptAt]} \\(`), `round ${round}: and no session or set was made for them`);
+    }
+  });
+
   it('finishes a second tab\'s sign-in after the first has finished', async () => {
     const b = new Browser(base);
     await signIn(b, 'dave');

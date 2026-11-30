@@ -59,6 +59,8 @@ export interface Stub {
   counts: { grant: number; clientOnly: number; continue: number; rotate: number; jwks: number; add: number; remove: number; poll: number; created: number; config: number };
   /** The stream's subjects now, as the subject JSON. */
   subjects: Set<string>;
+  /** People the next grant requests with interaction are granted to at once, with no interaction, in order. */
+  directGrants: string[];
   /** The Authorization header of every call to the transmitter. */
   ssfAuthorization: string[];
   /** The redirect query that finishes the interaction `redirectUrl` started, as `sub`. */
@@ -75,6 +77,7 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
   const counts = { grant: 0, clientOnly: 0, continue: 0, rotate: 0, jwks: 0, add: 0, remove: 0, poll: 0, created: 0, config: 0 };
   const nonces = new Map<string, string>();
   const subjects = new Set<string>();
+  const directGrants: string[] = [];
   const ssfAuthorization: string[] = [];
   const queue = new Map<string, string>();
   const streams: Record<string, unknown>[] = [];
@@ -112,6 +115,18 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
                 value: `client-${n}`, access: body.access_token?.access ?? [], expires_in: 3600,
                 manage: { uri: `${base}/manage/c${n}`, access_token: { value: `m-c${n}` } },
               },
+            });
+          }
+          const direct = directGrants.shift();
+          if (direct !== undefined) {
+            const d = ++counts.grant;
+            return out(200, {
+              access_token: {
+                value: `user-${direct}-${d}`, access: ['ssf.read'], expires_in: 3600,
+                manage: { uri: `${base}/manage/u${d}`, access_token: { value: `m-u${d}` } },
+              },
+              continue: { uri: `${base}/grant/${d}`, access_token: { value: `cont-next-${d}` } },
+              subject: { sub_ids: [{ format: 'iss_sub', iss: base, sub: direct }] },
             });
           }
           const n = String(++counts.grant);
@@ -219,6 +234,7 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
     options,
     counts,
     subjects,
+    directGrants,
     ssfAuthorization,
     finishFor(redirectUrl: string, sub: string): string {
       const n = new URL(redirectUrl).pathname.split('/').pop()!;

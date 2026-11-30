@@ -54,6 +54,12 @@
 // nothing is tracked, and the tab is told to sign in again. The claim is by pending-grant id, which only
 // that browser's sealed cookie carries, so it can never place or drop a sign-in in another browser.
 //
+// DIRECT GRANTS. When the authorization server grants a person with no interaction, /login holds the
+// grant under a pending id of its own, puts that id in `gpending` like any other, and sends the browser
+// to /callback?held=<id>. The callback places it by the same rules as a redirect finish, so two direct
+// grants finishing at once in a browser with no set keep one person: the browser holds one `gpending`,
+// the other callback is refused, and its grant is never placed or tracked.
+//
 // Two cookies. `gpending` names the outstanding grants (their ids only; the continuation stays in this
 // process) and the account set they were started from, HMAC-signed, SameSite=Lax, path /: /login reads
 // it to keep earlier tabs' grants outstanding. It is not Secure on an http finish URI, including
@@ -607,6 +613,30 @@ function roomForSession(): void {
   if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
 }
 
+/** Grants issued with no interaction, by the pending id /login gave them, until their callback. */
+const heldGrants = new Map<string, { grant: Grant; until: number }>();
+
+function holdGrant(grant: Grant): string {
+  const now = Date.now();
+  for (const [k, v] of heldGrants) {
+    if (v.until > now && heldGrants.size < MAX_SESSIONS) break;
+    heldGrants.delete(k);
+  }
+  const id = `held-${randomBytes(18).toString('base64url')}`;
+  // As long as the pending cookie that names it.
+  heldGrants.set(id, { grant, until: now + 600_000 });
+  return id;
+}
+
+/** The held grant, when this browser's pending cookie names it; it is taken once. */
+function takeHeld(id: string, ids: readonly string[]): { grant: Grant; pendingId: string } {
+  if (!ids.includes(id)) throw new GnapError('validation', 'this callback is not a sign-in this browser started');
+  const held = heldGrants.get(id);
+  heldGrants.delete(id);
+  if (!held || held.until <= Date.now()) throw new GnapError('validation', 'this sign-in was already completed or has expired');
+  return { grant: held.grant, pendingId: id };
+}
+
 /** A new, empty account set. */
 function newSet(): string {
   const setId = randomBytes(32).toString('base64url');
@@ -834,25 +864,22 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         ...(person?.sub ? { expectedSub: person.sub } : {}),
         ...(person?.sub && person.iss ? { user: { sub_ids: [{ format: 'iss_sub', iss: person.iss, sub: person.sub }] } } : {}),
       });
-      if ('grant' in started) roomForSession();
       const setNow = cookies(req).aset;
       // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
       const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
-      if ('grant' in started) {
-        const placed = await placeSession(set ?? newSet(), started.grant.subject ?? { sub: 'unknown', claims: {}, assertionVerified: false }, started.grant);
-        res.writeHead(303, { location: `/u/${placed.account}/`, 'set-cookie': placed.setCookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-        res.end();
-        return;
-      }
+      // A grant issued with no interaction is held, not placed, until the browser comes back to the
+      // callback with the pending cookie that names it (see DIRECT GRANTS above).
+      const id = 'grant' in started ? holdGrant(started.grant) : started.pending.id;
       const earlier = unseal<PendingCookie>(cookies(req).gpending);
-      const ids = [started.pending.id, ...(earlier?.ids ?? [])].slice(0, 3);
+      const ids = [id, ...(earlier?.ids ?? [])].slice(0, 3);
       const pending = cookie('gpending', sealed({ ids, ...(set ? { set } : {}) }), { maxAge: 600 });
       const setCookies = [pending];
       if (set) {
         const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
         setCookies.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
       }
-      res.writeHead(302, { location: started.redirectUrl, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      const location = 'grant' in started ? `/callback?held=${encodeURIComponent(id)}` : started.redirectUrl;
+      res.writeHead('grant' in started ? 303 : 302, { location, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end();
     } catch (err) {
       const what = explain(err);
@@ -867,7 +894,10 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const pending = unseal<PendingCookie>(cookies(req).gpending);
     const clearPending = cookie('gpending', '', { maxAge: 0 });
     try {
-      const done = await gnap.finishRedirect(url.searchParams, { allowedIds: pending?.ids ?? [] });
+      const held = url.searchParams.get('held');
+      const done = held !== null
+        ? takeHeld(held, pending?.ids ?? [])
+        : await gnap.finishRedirect(url.searchParams, { allowedIds: pending?.ids ?? [] });
       if (!done.grant.subject) throw new GnapError('validation', 'the grant has no subject');
       // From here to placeSession's write of the set there is no await, so no other callback changes
       // the sets between this look and that write.
