@@ -15,10 +15,16 @@ import { signRequest } from './httpsig.ts';
 import { detachedJws } from './jwsd.ts';
 import { publicKeyObject, type ClientKey } from './keys.ts';
 import { readConfigFile, resolveConfig, isLoopback, type ResolvedConfig } from './config.ts';
+import {
+  deny, engineAccess, engineSubject, failureText, loadIyaPep, pepLiveStatus, unavailable, viewOf,
+  type AccessRequest, type DecisionView, type EmbeddedPep,
+} from './pep.ts';
 import { personFrom, type Person } from './subject.ts';
 import type { Jwk } from './ssf/jws.ts';
 
 const FRONT_CHANNEL = ['access_token', 'id_token', 'token', 'value', 'continue', 'refresh_token'];
+/** How many revoked continuation URIs {@link GnapClient.decideGrant} remembers. */
+const REVOKED_REMEMBERED = 10_000;
 
 /** A continuation or management handle. The token is presented as `Authorization: GNAP`. */
 export interface Continuation {
@@ -113,11 +119,15 @@ export class GnapClient {
   #jwks: Jwk[] | undefined;
   readonly #pending = new Map<string, PendingGrant>();
   readonly #used = new Set<string>();
+  readonly #revoked: string[] = [];
+  #pepReady: Promise<void> | undefined;
+  #pepStartError: string | undefined;
 
   private constructor(config: ResolvedConfig) {
     this.config = config;
     this.#subIdFormats = [...config.subIdFormats];
     this.#assertionFormats = [...config.assertionFormats];
+    this.#startPep();
   }
 
   /** Loads `path` and the key it names. Does not discover. */
@@ -154,6 +164,11 @@ export class GnapClient {
   /** The instance identifier from the first response, once the server has issued one. */
   get instanceId(): string | undefined {
     return this.#instanceId;
+  }
+
+  /** The embedded PEP, when the configuration has a `pep` section. */
+  get pep(): EmbeddedPep | undefined {
+    return this.config.pep;
   }
 
   /** TLS for every call to the authorization server and, for mutual TLS, the client certificate. */
@@ -300,11 +315,71 @@ export class GnapClient {
     return next;
   }
 
-  /** Revokes the whole grant (RFC 9635 section 5.4). A 204 is success. */
+  /** Revokes the whole grant (RFC 9635 section 5.4). A 204 is success. {@link GnapClient.decideGrant} then denies it. */
   async revoke(grant: Grant): Promise<void> {
     if (!grant.continue) throw new GnapError('protocol', 'this grant has no continuation, so it cannot be revoked');
     this.#checkSameOrigin(grant.continue.uri, 'continue.uri');
     await this.#signedJson('DELETE', grant.continue.uri, { token: grant.continue.accessToken });
+    this.rememberRevoked(grant.continue.uri);
+  }
+
+  /**
+   * Decides one access for the person a grant named. With no `pep` section
+   * the answer is unavailable: nothing here permits by default. This does
+   * not throw. `httpStatus()` is 200 only for a Permit.
+   */
+  async decide(person: Person | undefined, access: AccessRequest): Promise<DecisionView> {
+    if (!person) return deny('the grant names no subject');
+    if (!this.config.pep) return unavailable('no pep section is configured');
+    if (this.#pepReady) await this.#pepReady;
+    if (this.#pepStartError) return unavailable(this.#pepStartError);
+    const pkg = loadIyaPep();
+    if (!pkg) return unavailable('the PEP could not decide');
+    try {
+      return viewOf(await this.config.pep.decide(engineSubject(pkg, person), engineAccess(pkg, access)));
+    } catch (err) {
+      return unavailable(failureText(err));
+    }
+  }
+
+  /**
+   * {@link GnapClient.decide} for a grant's subject. A grant that has ended
+   * is denied without asking: no subject, one this client revoked, or one
+   * whose access token has expired. This does not throw.
+   */
+  async decideGrant(grant: Grant | undefined, access: AccessRequest): Promise<DecisionView> {
+    if (!grant?.subject) return deny('the grant names no subject');
+    if (grant.continue && this.#revoked.includes(grant.continue.uri)) return deny('the grant was revoked');
+    if (grant.expiresAt !== undefined && grant.expiresAt <= Date.now()) return deny("the grant's access token has expired");
+    return this.decide(grant.subject, access);
+  }
+
+  /** What `GET /live-status` puts under `pep`, when a section is configured. */
+  pepStatus(): Record<string, unknown> | undefined {
+    return pepLiveStatus(this.config.pep);
+  }
+
+  /** Records a continuation URI {@link GnapClient.decideGrant} treats as revoked. Tests call this without HTTP. */
+  rememberRevoked(uri: string | undefined): void {
+    if (!uri) return;
+    if (this.#revoked.length >= REVOKED_REMEMBERED) this.#revoked.shift();
+    this.#revoked.push(uri);
+  }
+
+  #startPep(): void {
+    const pep = this.config.pep;
+    if (!pep) return;
+    try {
+      const started = pep.start();
+      if (started && typeof (started as Promise<void>).then === 'function') {
+        this.#pepReady = Promise.resolve(started).then(() => undefined, (err: unknown) => {
+          this.#pepStartError = failureText(err);
+        });
+      }
+    } catch (err) {
+      const detail = failureText(err);
+      throw new GnapError('config', detail === 'the PEP could not decide' ? 'the PEP did not start' : detail, { cause: err });
+    }
   }
 
   /** Rotates the access token when it expires within 60 seconds, or already has. */

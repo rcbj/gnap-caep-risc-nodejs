@@ -17,6 +17,8 @@
 
 export { GnapClient } from './client.ts';
 export type { Continuation, FinishedGrant, Grant, GrantRequestOptions, PendingGrant, SecurityPosture } from './client.ts';
+export { DecisionView, defaultPdpUrl, subjectId, subjectProperties, POLICIES_CHANGED_EVENT, wantsEvents } from './pep.ts';
+export type { AccessRequest, DecisionKind, EmbeddedPep } from './pep.ts';
 export { readConfigFile, resolveConfig } from './config.ts';
 export type { GnapConfigFile, ResolvedConfig } from './config.ts';
 export { discoverGrantServer, discoverOpenId, validateGrantServer, wellKnownUrls } from './discovery.ts';

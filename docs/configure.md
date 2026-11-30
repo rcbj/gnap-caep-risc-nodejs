@@ -4,7 +4,7 @@ title: Setting up iya-sts
 
 # Setting up iya-sts
 
-`scripts/configure-iya-sts.ts` registers the demo as a GNAP client of a running [iya-sts](https://rcbj.github.io/iya-sts/). The grant endpoint in `demo/gnap.json` is `https://localhost:8081/gnap`. What iya-sts stores for a GNAP application is described in [Configure a GNAP application](https://rcbj.github.io/iya-sts/configure-gnap.html).
+`scripts/configure-iya-sts.ts` registers the demo as a GNAP client of a running [iya-sts](https://rcbj.github.io/iya-sts/). The grant endpoint in `demo/gnap.json` is `https://localhost:8081/gnap`. What iya-sts stores for a GNAP application is described in [Configure a GNAP application](https://rcbj.github.io/iya-sts/configure-gnap.html). `--pep` (local when the mode is left out, or `--pep central`) also sets up the embedded PEP; [Remote PEP](remote-pep.md) is that guide.
 
 ```sh
 npm run generate-key -- --config demo/gnap.json --cn localhost

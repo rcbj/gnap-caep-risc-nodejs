@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { GnapError } from './errors.ts';
 import { loadClientKey, type ClientKey, type KeyProof } from './keys.ts';
+import { buildEmbeddedPep, type EmbeddedPep } from './pep.ts';
 import { trimTrailingSlashes } from './text.ts';
 
 const PROOFS: readonly KeyProof[] = ['mtls', 'httpsig', 'jwsd'];
@@ -69,7 +70,12 @@ export interface GnapConfigFile {
   maxWaitSec?: number;
   /** How long a pending interaction may sit. Default 600. */
   transactionTtlSec?: number;
-  ssf?: { transmitter?: string; pollIntervalMs?: number };
+  ssf?: { transmitter?: string; pollIntervalMs?: number; addSubjects?: boolean };
+  /**
+   * The embedded PEP. Absent means off. `mode` omitted is `local`. The PEP's
+   * key (`assertionKey`) is its own, not `privateKey`.
+   */
+  pep?: Record<string, unknown>;
 }
 
 /** Configuration after paths and the key have been read. */
@@ -97,6 +103,10 @@ export interface ResolvedConfig {
   maxWaitSec: number;
   transactionTtlSec: number;
   ssf?: { transmitter: string; pollIntervalMs?: number };
+  /** Add Subject and Remove Subject on the receiver. Default true. Not part of `ssf`. */
+  addSubjects: boolean;
+  /** The embedded PEP, built and not yet started, when the file has a `pep` section. */
+  pep?: EmbeddedPep;
 }
 
 function asObject(raw: unknown): GnapConfigFile {
@@ -234,13 +244,24 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
   const tlsCa = readTrust(doc.tlsCa, baseDir);
 
   let ssf: ResolvedConfig['ssf'];
+  let addSubjects = true;
   if (!signalsOff) {
     const transmitterRaw = doc.ssf?.transmitter ?? doc.transmitterIssuer;
     const transmitter = transmitterRaw === undefined ? undefined : trimTrailingSlashes(transmitterRaw);
     if (transmitter) {
       if (!/^https?:\/\//.test(transmitter)) throw new GnapError('config', 'ssf.transmitter must be an http(s) URL');
+      if (doc.ssf && Object.hasOwn(doc.ssf, 'addSubjects') && typeof doc.ssf.addSubjects !== 'boolean') {
+        throw new GnapError('config', 'ssf.addSubjects must be true or false');
+      }
+      if (typeof doc.ssf?.addSubjects === 'boolean') addSubjects = doc.ssf.addSubjects;
       ssf = { transmitter, ...(doc.ssf?.pollIntervalMs ? { pollIntervalMs: doc.ssf.pollIntervalMs } : {}) };
     }
+  }
+
+  let pep: EmbeddedPep | undefined;
+  if (doc.pep !== undefined && doc.pep !== null) {
+    if (typeof doc.pep !== 'object' || Array.isArray(doc.pep)) throw new GnapError('config', 'pep must be an object');
+    pep = buildEmbeddedPep(doc.pep, grantEndpoint, application, ssf !== undefined, tlsCa, baseDir, key);
   }
 
   const display = doc.display && (doc.display.name || doc.display.uri)
@@ -270,6 +291,8 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
     maxWaitSec: doc.maxWaitSec ?? 30,
     transactionTtlSec: doc.transactionTtlSec ?? 600,
     ...(ssf ? { ssf } : {}),
+    addSubjects,
+    ...(pep ? { pep } : {}),
   };
 }
 
