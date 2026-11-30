@@ -17,6 +17,10 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 COPY packages/gnap-caep-risc-nodejs/tsconfig.json packages/gnap-caep-risc-nodejs/
 COPY packages/gnap-caep-risc-nodejs/src packages/gnap-caep-risc-nodejs/src
 RUN npm run build -w packages/gnap-caep-risc-nodejs
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
+# and the demo stage copies dist alone; no other package's install scripts run.
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 # The setup script and the key generator, run from their TypeScript sources. scripts/live_iya_sts.py
 # runs configure-iya-sts.ts and generate-key in this image, not on the host. `--target tools`.
@@ -50,6 +54,7 @@ COPY packages/gnap-caep-risc-nodejs/package.json packages/gnap-caep-risc-nodejs/
 COPY demo/package.json demo/
 RUN npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
 COPY --from=build /src/packages/gnap-caep-risc-nodejs/dist packages/gnap-caep-risc-nodejs/dist
+COPY --from=build /src/node_modules/iya-pep/dist node_modules/iya-pep/dist
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts listener CA trust
 # chain scripts/configure-iya-sts.ts saved. The image trusts that iya-sts with no bind mount and no
 # fetch. Rebuild after running the install script against a different iya-sts.
