@@ -24,7 +24,7 @@ The script prints the trust anchor's SHA-256 fingerprint. Compare it with the Ro
 
 ## What it registers
 
-The application id is the file's `application` (`gnap-caep-risc-demo`). The kind is `gnap-client`. The protocol is `gnap`. The fields are:
+The application id is the file's `application` (`gnap-caep-risc-nodejs-demo`). The kind is `gnap-client`. The protocol is `gnap`. The fields are:
 
 | Field | Value |
 |---|---|

@@ -22,7 +22,7 @@ describe('configure-iya-sts', () => {
   const config = join(dir, 'gnap.json');
   writeFileSync(config, JSON.stringify({
     grantEndpoint: 'https://localhost:8081/gnap',
-    application: 'gnap-caep-risc-demo',
+    application: 'gnap-caep-risc-nodejs-demo',
     display: { name: 'GNAP CAEP RISC demo', uri: 'http://localhost:3000/' },
     access: ['ssf.read', 'ssf.manage'],
     keyProof: 'mtls',
@@ -36,7 +36,7 @@ describe('configure-iya-sts', () => {
 
   it('reads the file, and prefers its finish URI over --public-url', () => {
     const files = filesOf(config, 'http://other.example:9');
-    assert.equal(files.application, 'gnap-caep-risc-demo');
+    assert.equal(files.application, 'gnap-caep-risc-nodejs-demo');
     assert.equal(files.finishUri, 'http://localhost:3000/callback');
     assert.equal(files.displayUri, 'http://localhost:3000/');
     assert.equal(files.name, 'GNAP CAEP RISC demo');
@@ -59,7 +59,7 @@ describe('configure-iya-sts', () => {
     const body = create.body as {
       identifier: string; name: string; kind: string; protocols: string[]; fields: Record<string, unknown>;
     };
-    assert.equal(body.identifier, 'gnap-caep-risc-demo');
+    assert.equal(body.identifier, 'gnap-caep-risc-nodejs-demo');
     assert.equal(body.name, 'GNAP CAEP RISC demo');
     assert.equal(body.kind, 'gnap-client');
     assert.deepEqual(body.protocols, ['gnap']);
@@ -93,7 +93,7 @@ describe('configure-iya-sts', () => {
     const uid = plan.find((call) => call.path.endsWith('/applications/set-custom-claim'));
     assert.equal(uid?.when, 'always');
     assert.deepEqual(uid?.body, {
-      application: 'gnap-caep-risc-demo',
+      application: 'gnap-caep-risc-nodejs-demo',
       set: 'gnap_access_token',
       name: 'uid',
       value: '${username}',
@@ -187,7 +187,7 @@ describe('configure-iya-sts', () => {
     assert.ok(plan.some((line) => line.includes('"mode": "local"') && line.includes('"assertionKey"')));
     const central = pepPlan(files, 'https://idp.test', 'other', 'central').join('\n');
     assert.match(central, /"mode": "central"/);
-    assert.match(central, /bound to gnap-caep-risc-demo/);
+    assert.match(central, /bound to gnap-caep-risc-nodejs-demo/);
   });
 
   it('keeps other pep members and makes a P-256 key only when asked', () => {
