@@ -10,7 +10,7 @@
 //                         ?account=<a> asks for that person again (a user hint and expectedSub)
 //   GET  /callback        the redirect finish: checks the hash, continues the grant, 303 to the account
 //   POST /gnap/push       a push finish, for a deployment that registers one. This demo uses redirect.
-//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events and the stream
+//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events, ?tab=pep policy enforcement
 //   GET  /u/<a>/events    Server-Sent Events for that account
 //   GET  /u/<a>/api/signals  the same events as JSON (?after=<id>)
 //   POST /u/<a>/signals/verify  asks the transmitter for a verification event
@@ -75,6 +75,7 @@ import {
   type Grant, type Person, type SignalEvent,
 } from 'gnap-caep-risc-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
+import { chosenTab, policyPanel, tabs, type Tab } from './sections.ts';
 import { personWithAccessTokenUid } from './uid-claim.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -430,14 +431,6 @@ ${body}
 `;
 }
 
-type Tab = 'identity' | 'events';
-
-function tabs(base: string, active: Tab, count = 0): string {
-  const tab = (id: Tab, label: string) =>
-    `<a class="page-tab" role="tab" href="${base}/?tab=${id}" aria-selected="${id === active}"${id === active ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<nav class="page-tabs" role="tablist" aria-label="Sections">${tab('identity', 'Identity')}${tab('events', `CAEP &amp; RISC events <span class="count" id="signal-count">${count || ''}</span>`)}</nav>`;
-}
-
 function member(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'object') {
@@ -522,6 +515,34 @@ function claimRows(session: Session, gnap: GnapClient | undefined): string {
   return rows.map(([name, value]) => `<tr><th>${esc(name)}</th><td>${esc(value)}</td></tr>`).join('');
 }
 
+/**
+ * What GET /live-status puts under pep, plus the decision counters from pep.status()
+ * when that report leaves them out. Nothing when no PEP is configured.
+ */
+function pepForPage(gnap: GnapClient | undefined): unknown {
+  if (!gnap) return undefined;
+  let live: Record<string, unknown> | undefined;
+  try {
+    live = gnap.pepStatus();
+  } catch (err) {
+    console.warn(`pep status: ${(err as Error).message}`);
+    return { error: 'status could not be read' };
+  }
+  if (!live) return undefined;
+  let raw: Record<string, unknown> | undefined;
+  try {
+    raw = gnap.config.pep?.status();
+  } catch {
+    raw = undefined;
+  }
+  if (!raw) return live;
+  const out: Record<string, unknown> = { ...live };
+  for (const key of ['decisions', 'allowed', 'refused', 'denied', 'unavailable']) {
+    if (out[key] === undefined && raw[key] !== undefined) out[key] = raw[key];
+  }
+  return out;
+}
+
 function home(session: Session | undefined, gnap: GnapClient | undefined, problem?: string, tab: Tab = 'identity', notice?: string,
   accounts: Array<{ session: Session }> = [], gone?: string): string {
   if (session) {
@@ -529,13 +550,14 @@ function home(session: Session | undefined, gnap: GnapClient | undefined, proble
     const identity = `<table class="facts">${claimRows(session, gnap)}</table>
 <p><small>The access token, the continuation and the management token stay in this process. This page does not show them.</small></p>`;
     const count = session.signals.length;
+    const panel = tab === 'events' ? eventsPanel(base, session, notice) : tab === 'pep' ? policyPanel(pepForPage(gnap)) : identity;
     return page('Signed in', `<h1>Signed in as ${esc(who(session.person))}</h1>
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
 <p id="signal-banner" class="problem" hidden></p>
 <p id="signal-toast" class="notice" hidden></p>
-<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
+<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${panel}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
 <script src="/app.js"></script>`, signedInChrome(session));
   }
@@ -844,9 +866,9 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const session = hereAccount?.session;
     const gnap = tryClient();
     const problem = gnap ? undefined : `The GNAP client is not configured yet: ${gnapError ?? 'the key could not be read'}. Run npm run generate-key, then npm run configure-iya-sts.`;
-    const tab = url.searchParams.get('tab') === 'events' ? 'events' : 'identity';
+    const tab = chosenTab(url.searchParams.get('tab'));
     const notice = url.searchParams.get('verify') === 'sent'
-      ? 'Verification event requested; it shows in the log within a few seconds.'
+      ? 'Asked for a verification event; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The transmitter refused the verification request; see the demo\'s log.' : undefined;
     const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
       : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;

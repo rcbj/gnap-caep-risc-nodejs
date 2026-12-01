@@ -31,7 +31,7 @@ FROM build AS tools
 RUN apk add --no-cache openssl
 COPY VERSION ./
 COPY scripts scripts
-COPY demo/gnap.json demo/server.ts demo/uid-claim.ts demo/
+COPY demo/gnap.json demo/server.ts demo/uid-claim.ts demo/sections.ts demo/
 
 # The unit suite: `docker build --target test .`. node:test against the stub authorization server and
 # the stub transmitter, the setup script's plan, and the check that the manifests follow VERSION.

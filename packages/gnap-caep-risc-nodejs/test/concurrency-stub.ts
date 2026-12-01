@@ -51,6 +51,8 @@ export interface StubOptions {
   configMs?: (n: number) => number;
   /** Put an `id_token` assertion in each continuation answer, audienced to this application. */
   idTokenAudience?: string;
+  /** The `acr` claim on that id_token. Absent, the token has no acr, as before. */
+  acr?: string;
 }
 
 export interface Stub {
@@ -85,8 +87,10 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
 
   function idToken(sub: string): string {
     const now = Math.floor(Date.now() / 1000);
-    return compact({ iss: base, aud: options.idTokenAudience, sub, iat: now, exp: now + 600, email: `${sub}@example.test` },
-      idKeys.privateKey, { alg: 'RS256', kid: 'id1', typ: 'JWT' });
+    return compact({
+      iss: base, aud: options.idTokenAudience, sub, iat: now, exp: now + 600, email: `${sub}@example.test`,
+      ...(options.acr ? { acr: options.acr } : {}),
+    }, idKeys.privateKey, { alg: 'RS256', kid: 'id1', typ: 'JWT' });
   }
 
   const server = http.createServer((req, res) => {
