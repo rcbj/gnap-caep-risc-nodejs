@@ -192,6 +192,8 @@ Rotate the key by deleting the file and running the install script with `--pep`,
 
 ## The demo and testing protected pages
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Request verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 With a `pep` section, the demo decides two pages after a sign-in. Signed out, both are 401 and the page says "Sign in first". Then `httpStatus()` is the response: 200 on a Permit, 403 on a Deny and on Unavailable ("The PEP could not decide").
 
 - `GET /attribute-protected` is `read` on resource type `attribute-protected`, id `attr1`. A Permit says your `attr1` is `abc123`.
