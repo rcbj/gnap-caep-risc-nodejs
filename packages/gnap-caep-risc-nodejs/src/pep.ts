@@ -57,7 +57,7 @@ export interface Decision {
 export const POLICIES_CHANGED_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
 
 /** The `iya-pep` this library is built and tested against: `peerDependencies` names the same commit. */
-export const IYA_PEP_SPEC = 'github:rcbj/iya-pep-nodejs#1d146706b0137c5573739c1fe19078de7eef5183';
+export const IYA_PEP_SPEC = 'github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2';
 /** A `pep` section without the package. */
 export const MISSING_PACKAGE = `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install ${IYA_PEP_SPEC}`;
 const SAME_KEY = 'pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own';
