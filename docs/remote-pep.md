@@ -4,7 +4,7 @@ title: Remote PEP
 
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether the person a GNAP grant names may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is the shared [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) package, an optional peer dependency of this library pinned to one commit (`github:rcbj/iya-pep-nodejs#817bb22245d48e54718dde4bf91ff1cc85d92ac3`). This library builds it from your configuration, turns the GNAP sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206) and [gnap-caep-risc-nodejs #52](https://github.com/rcbj/gnap-caep-risc-nodejs/issues/52).
+This library can ask iya-sts's authorization policy whether the person a GNAP grant names may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is the shared [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) package, an optional peer dependency of this library pinned to one commit (`github:rcbj/iya-pep-nodejs#1d146706b0137c5573739c1fe19078de7eef5183`). This library builds it from your configuration, turns the GNAP sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206) and [gnap-caep-risc-nodejs #52](https://github.com/rcbj/gnap-caep-risc-nodejs/issues/52).
 
 The PEP never permits by default. A decision is a Permit, a Deny, or Unavailable. `httpStatus()` is 200 only for a Permit and 403 for a Deny and for Unavailable. A failure of the PEP is a 403, never a Permit.
 
@@ -86,10 +86,10 @@ The PEP is optional, as the Rust library's `pep` feature is. `iya-pep` is an opt
 
 ```sh
 npm install gnap-caep-risc-nodejs
-npm install github:rcbj/iya-pep-nodejs#817bb22245d48e54718dde4bf91ff1cc85d92ac3
+npm install github:rcbj/iya-pep-nodejs#1d146706b0137c5573739c1fe19078de7eef5183
 ```
 
-`package.json` names the commit in `peerDependencies` (and `devDependencies`, for this repository's tests), and the lockfile resolves the same one; it is never a branch. `IYA_PEP_SPEC`, exported by the library, is that spec. The engine is not vendored in this repository. The library builds and runs without the package, and a configuration with no `pep` section never loads it. A `pep` section when the package is not installed is refused when the configuration is read: `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#817bb22245d48e54718dde4bf91ff1cc85d92ac3`. The demo depends on the package, so its image has the PEP; the test stage installs it as a development dependency and the PEP tests never skip.
+`package.json` names the commit in `peerDependencies` (and `devDependencies`, for this repository's tests), and the lockfile resolves the same one; it is never a branch. `IYA_PEP_SPEC`, exported by the library, is that spec. The engine is not vendored in this repository. The library builds and runs without the package, and a configuration with no `pep` section never loads it. A `pep` section when the package is not installed is refused when the configuration is read: `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#1d146706b0137c5573739c1fe19078de7eef5183`. The demo depends on the package, so its image has the PEP; the test stage installs it as a development dependency and the PEP tests never skip.
 
 ## Configure
 
