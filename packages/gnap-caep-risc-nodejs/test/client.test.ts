@@ -229,7 +229,7 @@ describe('the GNAP client', { concurrency: 1 }, () => {
     return GnapClient.create(GnapClient.resolve({
       grantEndpoint: `${base}/gnap`,
       idTokenIssuer: base,
-      application: 'gnap-caep-risc-demo',
+      application: 'gnap-caep-risc-nodejs-demo',
       display: { name: 'GNAP CAEP RISC demo', uri: 'http://127.0.0.1:3000/' },
       access: ['ssf.read', 'ssf.manage'],
       subIdFormats: ['iss_sub', 'account', 'opaque'],
@@ -380,7 +380,7 @@ describe('the GNAP client', { concurrency: 1 }, () => {
       () => audience.finishRedirect({ hash: hash2, interact_ref: 'ref-a' }, { allowedIds: [next.result.pending.id] }),
       /id_token is for/,
     );
-    behavior.aud = 'gnap-caep-risc-demo';
+    behavior.aud = 'gnap-caep-risc-nodejs-demo';
     behavior.issSub = 'other-user';
     behavior.sub = 'user-1';
     const third = await started(gnap);
@@ -394,7 +394,7 @@ describe('the GNAP client', { concurrency: 1 }, () => {
   });
 
   it('accepts the application identifier as the ID token audience', async () => {
-    behavior.aud = 'gnap-caep-risc-demo';
+    behavior.aud = 'gnap-caep-risc-nodejs-demo';
     behavior.sub = 'user-2';
     const gnap = client('httpsig');
     const { result, request } = await started(gnap);

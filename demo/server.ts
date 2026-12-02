@@ -10,7 +10,7 @@
 //                         ?account=<a> asks for that person again (a user hint and expectedSub)
 //   GET  /callback        the redirect finish: checks the hash, continues the grant, 303 to the account
 //   POST /gnap/push       a push finish, for a deployment that registers one. This demo uses redirect.
-//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events and the stream
+//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events, ?tab=pep policy enforcement
 //   GET  /u/<a>/events    Server-Sent Events for that account
 //   GET  /u/<a>/api/signals  the same events as JSON (?after=<id>)
 //   POST /u/<a>/signals/verify  asks the transmitter for a verification event
@@ -19,17 +19,51 @@
 //   POST /logout          signs every account in this browser out of this application
 //   GET  /healthz         for the container's health check
 //   GET  /live-status     JSON for scripts/live_iya_sts.py: signedIn and subject for this browser, the
-//                         receiver state, and the type and jti of every event received. No tokens.
+//                         receiver state, the type and jti of every event received, and `pep` when a
+//                         pep section is configured. No tokens.
+//   GET  /u/<a>/attribute-protected   the PEP decides read on attribute-protected/attr1 for that account
+//   GET  /u/<a>/orders/<id>     read on that order for that account; any other method is write
+//   GET  /attribute-protected, /orders/<id>   the same for the browser's one account: 401 with nobody
+//                         signed in, and 300 (choose an account) with several, so a tab never gets a
+//                         decision about somebody it is not showing
+//   GET  /pep-status      the PEP's status for a signed-in browser. 401 without a session.
 //
-// SHARED SIGNALS starts after the first successful grant, not when the process starts, so the home page
-// does not contact the authorization server. One poll stream, authenticated by a GNAP access token and
-// the same key proof (mutual TLS in this demo). The latest grant is kept for that poll after the
-// browser session that obtained it has signed out. An ending event ends the matching local sessions.
+// SHARED SIGNALS starts after the first successful sign-in, not when the process starts, so the home
+// page does not contact the authorization server. One poll stream, authenticated by the application's
+// OWN client-only grant (RFC 9635 section 1.6.2: no interaction, no subject) and the same key proof
+// (mutual TLS in this demo), never by a person's grant. iya-sts issues it because configure-iya-sts
+// marks the application gnapSkipInteraction. An ending event ends the matching local sessions only.
 // `signals: false` does not start the receiver and does not contact a transmitter.
 //
+// SEVERAL USERS AT ONCE. Every request is handled concurrently by node:http. Per-person state lives in
+// that person's session; the process-wide state is the receiver, its client-only grant, and the event
+// lists every signed-in user sees (deliberately shared; capped).
+//
+// ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
+// browser away, so an `aset` cookie planted earlier no longer reaches the set the person signs in to,
+// and records that id in the sealed pending cookie. A callback merges into the browser's set only when
+// the `aset` it carries is live and is the one its pending cookie recorded; it never renames the set,
+// so two tabs of one browser finishing at once both land in it. It clears only the pending grant it
+// used. A callback that finds a live `aset` other than the one it started from is refused rather than
+// merged into it or replacing it. No set id ever leads to another one.
+//
+// A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
+// callback to place its person creates the set and claims the browser's other outstanding pending
+// grants; a callback whose pending cookie names a claimed grant is from that same browser, found no set
+// because the first response has not reached it yet, and creates no session: its grant is dropped,
+// nothing is tracked, and the tab is told to sign in again. The claim is by pending-grant id, which only
+// that browser's sealed cookie carries, so it can never place or drop a sign-in in another browser.
+//
+// DIRECT GRANTS. When the authorization server grants a person with no interaction, /login holds the
+// grant under a pending id of its own, puts that id in `gpending` like any other, and sends the browser
+// to /callback?held=<id>. The callback places it by the same rules as a redirect finish, so two direct
+// grants finishing at once in a browser with no set keep one person: the browser holds one `gpending`,
+// the other callback is refused, and its grant is never placed or tracked.
+//
 // Two cookies. `gpending` names the outstanding grants (their ids only; the continuation stays in this
-// process), HMAC-signed, scoped to /callback, SameSite=Lax. It is not Secure on an http finish URI,
-// including localhost. `aset` is the account set. Tokens never reach the browser.
+// process) and the account set they were started from, HMAC-signed, SameSite=Lax, path /: /login reads
+// it to keep earlier tabs' grants outstanding. It is not Secure on an http finish URI, including
+// localhost. `aset` is the account set. Tokens never reach the browser.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -37,10 +71,11 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  EVENT, GnapClient, GnapError, SignalsReceiver, trackedFromPerson,
+  EVENT, GnapClient, GnapError, SignalsReceiver, trackedFromPerson, type Decision,
   type Grant, type Person, type SignalEvent,
 } from 'gnap-caep-risc-nodejs';
 import { onPort } from '../scripts/redirects.mjs';
+import { chosenTab, policyPanel, tabs, type Tab } from './sections.ts';
 import { personWithAccessTokenUid } from './uid-claim.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -149,7 +184,8 @@ const familyOf = (uri: string): LoggedEvent['family'] => (/\/caep\//.test(uri) ?
 // The heading and the account list prefer the access token's `uid` claim. Without that
 // claim they use the user part of the account subject identifier. Shared Signals match
 // the protocol subject, not either of those names.
-const who = (person: Person) => person.uid || person.preferredUsername || person.email || person.name || person.sub;
+const claimUsername = (person: Person) => typeof person.claims.username === 'string' ? person.claims.username : '';
+const who = (person: Person) => person.uid || claimUsername(person) || person.preferredUsername || person.email || person.name || person.sub;
 
 const LOG_SIZE = 25;
 let sequence = 0;
@@ -168,7 +204,10 @@ function logFor(sid: string, entry: LoggedEvent): void {
 const liveEvents: Array<{ type: string; jti: string }> = [];
 
 let receiver: SignalsReceiver | undefined;
+/** The application's own grant for the stream. Never a person's. */
 let ssfGrant: Grant | undefined;
+/** The one request for or rotation of {@link ssfGrant} in flight; concurrent polls share it. */
+let ssfGrantLoading: Promise<Grant> | undefined;
 let receiverState = loaded.signalsOff
   ? 'signals are off'
   : SSF
@@ -188,6 +227,44 @@ async function watch(sid: string, person: Person, expires: number): Promise<void
   if (receiver) await receiver.track(trackedFromPerson(sid, person, new Date(expires)));
 }
 
+/** The Shared Signals rights in the configuration's access list. */
+function ssfAccess(gnap: GnapClient): unknown[] {
+  return (gnap.config.access ?? []).filter((right) =>
+    typeof right === 'string' ? right === 'ssf.read' || right === 'ssf.manage' : (right as { type?: unknown })?.type === 'ssf');
+}
+
+const freshEnough = (grant: Grant | undefined) => !!grant && (grant.expiresAt === undefined || grant.expiresAt - Date.now() > 60_000);
+
+/**
+ * The application's own grant for the stream: a client-only grant, rotated when it is about to
+ * expire, and requested again when it cannot be rotated. One request at a time, so concurrent polls
+ * and verifications share it and an older grant never replaces a newer one.
+ */
+function streamGrant(gnap: GnapClient): Promise<Grant> {
+  if (freshEnough(ssfGrant)) return Promise.resolve(ssfGrant!);
+  ssfGrantLoading ??= (async () => {
+    const from = ssfGrant;
+    let next: Grant | undefined;
+    if (from?.manage) {
+      try {
+        next = await gnap.ensureFresh(from);
+      } catch (err) {
+        console.warn(`ssf: the stream's grant did not rotate, so a new one is requested: ${explain(err)}`);
+      }
+    }
+    if (!freshEnough(next)) {
+      const started = await gnap.requestGrant({ access: ssfAccess(gnap), subject: false, interact: false });
+      if (!('grant' in started)) throw new GnapError('protocol', 'the authorization server wanted an interaction for the application\'s own grant');
+      next = started.grant;
+    }
+    ssfGrant = next;
+    return next!;
+  })().finally(() => {
+    ssfGrantLoading = undefined;
+  });
+  return ssfGrantLoading;
+}
+
 function startReceiver(): void {
   if (!SSF || receiver) return;
   const gnap = tryClient();
@@ -195,11 +272,7 @@ function startReceiver(): void {
   const r = new SignalsReceiver({
     transmitter: SSF.transmitter!,
     tls: gnap.tls(),
-    headers: async (request) => {
-      if (!ssfGrant) throw new Error('no grant yet');
-      ssfGrant = await gnap.ensureFresh(ssfGrant);
-      return gnap.authorizationHeaders(ssfGrant, request);
-    },
+    headers: async (request) => gnap.authorizationHeaders(await streamGrant(gnap), request),
     description: `gnap-caep-risc-nodejs demo (${gnap.config.application})`,
     ...(SSF.pollIntervalMs ? { pollIntervalMs: SSF.pollIntervalMs } : {}),
     onEndSessions: (ids: string[], event: SignalEvent) => {
@@ -210,6 +283,8 @@ function startReceiver(): void {
       console.log(`ssf: ${shortType(event.type)} ended ${ids.length} local session(s)`);
     },
   });
+  r.setAddSubjects(gnap.config.addSubjects);
+  r.usePep(gnap.pep);
   r.on('*', (event: SignalEvent) => {
     liveEvents.push({ type: event.type, jti: event.jti });
     if (liveEvents.length > 100) liveEvents.shift();
@@ -241,9 +316,10 @@ function startReceiver(): void {
   });
   receiver = r;
   receiverState = 'starting';
-  r.start().then(async () => {
+  // Sessions placed before this point were tracked already; start() adds their subjects.
+  for (const [sid, session] of sessions) void r.track(trackedFromPerson(sid, session.person, new Date(session.expires)));
+  r.start().then(() => {
     receiverState = `polling stream ${r.stream?.stream_id} at ${SSF.transmitter}`;
-    for (const [sid, session] of sessions) await r.track(trackedFromPerson(sid, session.person, new Date(session.expires)));
   }, (err: Error) => {
     receiverState = `not running: ${err.message}`;
     receiver = undefined;
@@ -251,10 +327,6 @@ function startReceiver(): void {
   });
 }
 
-function rememberGrant(grant: Grant): void {
-  ssfGrant = grant;
-  startReceiver();
-}
 
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const mac = (value: string) => createHmac('sha256', SECRET).update(value).digest('base64url');
@@ -333,24 +405,30 @@ function send(res: ServerResponse, status: number, body: string | Buffer, header
   res.end(body);
 }
 
-function page(title: string, body: string): string {
+function siteNav(account?: string): string {
+  const base = account ? `/u/${esc(account)}` : '';
+  return `<nav class="site-nav" aria-label="Demo pages"><a href="${base || '/'}${base ? '/' : ''}">Demo home</a><a href="${base}/attribute-protected">Attribute-protected</a><a href="${base}/orders/42">Order 42</a></nav>`;
+}
+
+function accountMenu(person: Person): string {
+  const name = esc(who(person));
+  return `<details class="acct-menu"><summary aria-label="Account menu"><span class="menu-name" title="${name}">${name}</span></summary><form method="post" action="/logout"><button type="submit">Sign out</button></form></details>`;
+}
+
+function signedInChrome(session: Session): string {
+  return `<div class="topbar">${siteNav(session.account)}${accountMenu(session.person)}</div>`;
+}
+
+function page(title: string, body: string, chrome = ''): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">gnap-caep-risc-nodejs demo</a></header><main>
+<body><header><a href="/">gnap-caep-risc-nodejs demo</a></header>${chrome}<main>
 ${body}
 </main><footer>A traditional web application signing in with GNAP through <a href="https://www.npmjs.com/package/gnap-caep-risc-nodejs">gnap-caep-risc-nodejs</a>.</footer></body>
 </html>
 `;
-}
-
-type Tab = 'identity' | 'events';
-
-function tabs(base: string, active: Tab, count = 0): string {
-  const tab = (id: Tab, label: string) =>
-    `<a class="page-tab" role="tab" href="${base}/?tab=${id}" aria-selected="${id === active}"${id === active ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<nav class="page-tabs" role="tablist" aria-label="Sections">${tab('identity', 'Identity')}${tab('events', `CAEP &amp; RISC events <span class="count" id="signal-count">${count || ''}</span>`)}</nav>`;
 }
 
 function member(value: unknown): string {
@@ -437,6 +515,34 @@ function claimRows(session: Session, gnap: GnapClient | undefined): string {
   return rows.map(([name, value]) => `<tr><th>${esc(name)}</th><td>${esc(value)}</td></tr>`).join('');
 }
 
+/**
+ * What GET /live-status puts under pep, plus the decision counters from pep.status()
+ * when that report leaves them out. Nothing when no PEP is configured.
+ */
+function pepForPage(gnap: GnapClient | undefined): unknown {
+  if (!gnap) return undefined;
+  let live: Record<string, unknown> | undefined;
+  try {
+    live = gnap.pepStatus();
+  } catch (err) {
+    console.warn(`pep status: ${(err as Error).message}`);
+    return { error: 'status could not be read' };
+  }
+  if (!live) return undefined;
+  let raw: Record<string, unknown> | undefined;
+  try {
+    raw = gnap.config.pep?.status();
+  } catch {
+    raw = undefined;
+  }
+  if (!raw) return live;
+  const out: Record<string, unknown> = { ...live };
+  for (const key of ['decisions', 'allowed', 'refused', 'denied', 'unavailable']) {
+    if (out[key] === undefined && raw[key] !== undefined) out[key] = raw[key];
+  }
+  return out;
+}
+
 function home(session: Session | undefined, gnap: GnapClient | undefined, problem?: string, tab: Tab = 'identity', notice?: string,
   accounts: Array<{ session: Session }> = [], gone?: string): string {
   if (session) {
@@ -444,15 +550,16 @@ function home(session: Session | undefined, gnap: GnapClient | undefined, proble
     const identity = `<table class="facts">${claimRows(session, gnap)}</table>
 <p><small>The access token, the continuation and the management token stay in this process. This page does not show them.</small></p>`;
     const count = session.signals.length;
+    const panel = tab === 'events' ? eventsPanel(base, session, notice) : tab === 'pep' ? policyPanel(pepForPage(gnap)) : identity;
     return page('Signed in', `<h1>Signed in as ${esc(who(session.person))}</h1>
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
 <p id="signal-banner" class="problem" hidden></p>
 <p id="signal-toast" class="notice" hidden></p>
-<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
+<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${panel}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
-<script src="/app.js"></script>`);
+<script src="/app.js"></script>`, signedInChrome(session));
   }
   return page('Sign in', `<h1>Sign in with GNAP</h1>
 ${problem ? `<p class="problem">${esc(problem)}</p>` : ''}
@@ -478,37 +585,114 @@ function explain(err: unknown): string {
   return (err as Error).message;
 }
 
-async function placeSession(oldSetId: string | undefined, person: Person, grant: Grant): Promise<{ account: string; setCookie: string }> {
-  if (sessions.size >= MAX_SESSIONS) {
-    for (const [k, s] of sessions) if (s.expires <= Date.now()) sessions.delete(k);
+/**
+ * Pending-grant ids of a browser whose first account set a callback created, each with that set: the
+ * creating callback's own id and every other id its pending cookie named. A callback with no live set
+ * whose pending cookie names one of these while that set is still live is a second sign-in from the
+ * same browser that finished at the same moment, and is not placed. Nothing here is ever used to reach
+ * a set. Each id is random and carried only by that browser's sealed cookie. Capped by count.
+ */
+const claimedPending = new Map<string, string>();
+
+function claim(ids: readonly string[], setId: string): void {
+  for (const id of ids) {
+    claimedPending.delete(id);
+    claimedPending.set(id, setId);
   }
-  if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
-  const sid = randomBytes(32).toString('base64url');
-  const until = Date.now() + SESSION_MS;
-  const accounts = accountsOfSet(oldSetId);
-  const shown = personWithAccessTokenUid(person, grant.accessToken);
-  const existing = accounts.find((a) => samePerson(a.session.person, shown));
-  const account = existing?.session.account ?? randomBytes(9).toString('base64url');
-  if (existing) {
-    endSession(existing.sid);
-    await receiver?.untrack(existing.sid);
-    tell(existing.sid, 'replaced', {});
-  }
+  while (claimedPending.size > MAX_SESSIONS) claimedPending.delete(claimedPending.keys().next().value!);
+}
+
+/** Whether another sign-in from this browser already created its first account set, still live. */
+function siblingPlaced(ids: readonly string[]): boolean {
+  return ids.some((id) => {
+    const setId = claimedPending.get(id);
+    return setId !== undefined && accountSets.has(setId);
+  });
+}
+
+/** Moves a live account set to a fresh id; the old id stops working at once. */
+function renewSet(held: string): string {
   const setId = randomBytes(32).toString('base64url');
-  const order = accounts.map((a) => (a.sid === existing?.sid ? sid : a.sid));
-  if (!existing) order.push(sid);
-  if (oldSetId) accountSets.delete(oldSetId);
-  accountSets.set(setId, order);
-  for (const x of order) {
-    const s = x === sid ? undefined : sessions.get(x);
+  const members = accountSets.get(held) ?? [];
+  accountSets.set(setId, members);
+  accountSets.delete(held);
+  for (const x of members) {
+    const s = sessions.get(x);
     if (s) s.setId = setId;
   }
-  sessions.set(sid, { person: shown, grant, expires: until, signals: [], setId, account });
-  rememberGrant(grant);
+  return setId;
+}
+
+/** Ends sessions past their expiry when the store is full; throws when it is still full. */
+function roomForSession(): void {
+  if (sessions.size >= MAX_SESSIONS) {
+    for (const [k, s] of sessions) {
+      if (s.expires > Date.now()) continue;
+      endSession(k);
+      void receiver?.untrack(k);
+    }
+  }
+  if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
+}
+
+/** Grants issued with no interaction, by the pending id /login gave them, until their callback. */
+const heldGrants = new Map<string, { grant: Grant; until: number }>();
+
+function holdGrant(grant: Grant): string {
+  const now = Date.now();
+  for (const [k, v] of heldGrants) {
+    if (v.until > now && heldGrants.size < MAX_SESSIONS) break;
+    heldGrants.delete(k);
+  }
+  const id = `held-${randomBytes(18).toString('base64url')}`;
+  // As long as the pending cookie that names it.
+  heldGrants.set(id, { grant, until: now + 600_000 });
+  return id;
+}
+
+/** The held grant, when this browser's pending cookie names it; it is taken once. */
+function takeHeld(id: string, ids: readonly string[]): { grant: Grant; pendingId: string } {
+  if (!ids.includes(id)) throw new GnapError('validation', 'this callback is not a sign-in this browser started');
+  const held = heldGrants.get(id);
+  heldGrants.delete(id);
+  if (!held || held.until <= Date.now()) throw new GnapError('validation', 'this sign-in was already completed or has expired');
+  return { grant: held.grant, pendingId: id };
+}
+
+/** A new, empty account set. */
+function newSet(): string {
+  const setId = randomBytes(32).toString('base64url');
+  accountSets.set(setId, []);
+  return setId;
+}
+
+/**
+ * Adds a signed-in person to an account set the caller chose (a live one, or one newSet() just made)
+ * with no await since its last look at the sets. Nothing here awaits before the set is written, so
+ * concurrent callbacks cannot interleave inside the choice.
+ */
+async function placeSession(into: string, person: Person, grant: Grant): Promise<{ account: string; setId: string; setCookie: string }> {
+  const sid = randomBytes(32).toString('base64url');
+  const until = Date.now() + SESSION_MS;
+  const shown = personWithAccessTokenUid(person, grant.accessToken);
+  const existing = accountsOfSet(into).find((a) => samePerson(a.session.person, shown));
+  const account = existing?.session.account ?? randomBytes(9).toString('base64url');
+  sessions.set(sid, { person: shown, grant, expires: until, signals: [], setId: into, account });
+  if (existing) endSession(existing.sid);
+  const order = [...(accountSets.get(into) ?? [])];
+  const at = existing ? order.indexOf(existing.sid) : -1;
+  if (at >= 0) order[at] = sid;
+  else order.push(sid);
+  accountSets.set(into, order);
+  if (existing) {
+    tell(existing.sid, 'replaced', {});
+    await receiver?.untrack(existing.sid);
+  }
+  startReceiver();
   await watch(sid, shown, until);
   console.log(`signed in ${who(shown)} (${shown.sub}); ${order.length} account(s) in this browser`);
-  const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
-  return { account, setCookie: cookie('aset', setId, { maxAge: Math.floor((longest - Date.now()) / 1000) }) };
+  const longest = Math.max(...(accountSets.get(into) ?? [sid]).map((x) => sessions.get(x)?.expires ?? 0));
+  return { account, setId: into, setCookie: cookie('aset', into, { maxAge: Math.floor((longest - Date.now()) / 1000) }) };
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -529,6 +713,49 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+/** Unavailable, in the shape of iya-pep's Decision, for when the client did not load. A non-permit is 403. */
+function noClient(why: string): Decision {
+  return { kind: 'Unavailable', obligations: [], advice: [], why, isPermit: () => false, httpStatus: () => 403 } as unknown as Decision;
+}
+
+/**
+ * Decides for one account. `account` is the account the URL names (`/u/<a>/...`). Without one, the
+ * browser's only account is used; with several, the browser is asked to choose (300), because which
+ * person a page decides for must be the one the tab shows.
+ */
+async function protect(
+  req: IncomingMessage,
+  res: ServerResponse,
+  account: { sid: string; session: Session } | undefined,
+  path: string,
+  action: string,
+  resourceType: string,
+  resourceId: string,
+  draw: (decision: Decision) => { title: string; body: string },
+): Promise<void> {
+  let chosen = account;
+  if (!chosen) {
+    const all = accountsOf(req);
+    if (!all.length) {
+      return send(res, 401, page('Sign in', `<h1>Sign in first</h1>
+<p>Sign in first.</p>
+<p class="buttons"><a class="button primary" href="/login">Sign in with GNAP</a></p>`));
+    }
+    if (all.length > 1) {
+      const links = all.map(({ session }) => `<li><a href="/u/${esc(session.account)}${esc(path)}">${esc(who(session.person))}</a></li>`).join('');
+      return send(res, 300, page('Choose an account', `<h1>Choose an account</h1>
+<p>Several people are signed in here. Open this page as:</p><ul>${links}</ul>`));
+    }
+    chosen = all[0];
+  }
+  const gnap = tryClient();
+  const decision = gnap
+    ? await gnap.decideGrant(chosen!.session.grant, { action, resourceType, resourceId })
+    : noClient(gnapError || 'the client did not load');
+  const drawn = draw(decision);
+  return send(res, decision.httpStatus(), page(drawn.title, drawn.body, signedInChrome(chosen!.session)));
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://demo.invalid');
   const method = req.method ?? 'GET';
@@ -537,18 +764,57 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/styles.css') return send(res, 200, STYLES, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'max-age=300' });
   if (url.pathname === '/live-status' && method === 'GET') {
     const first = accountsOf(req)[0];
+    const pep = tryClient()?.pepStatus();
     return send(res, 200, JSON.stringify({
       signedIn: Boolean(first),
       subject: first ? who(first.session.person) : null,
       receiver: receiverState,
       events: liveEvents,
+      ...(pep ? { pep } : {}),
     }), { 'content-type': 'application/json' });
+  }
+  if (url.pathname === '/pep-status' && method === 'GET') {
+    if (!accountsOf(req)[0]) return send(res, 401, 'sign in first', { 'content-type': 'text/plain' });
+    const live = tryClient()?.pepStatus();
+    const body = live
+      ? { enabled: true, registered: live.registered, mode: live.mode, policy: { held: live.holdsPolicy, count: live.policyCount, syncToken: live.syncToken }, eventsReceived: live.eventsReceived }
+      : { enabled: false, registered: false, mode: null, policy: { held: false, count: 0 }, why: 'no pep section is configured' };
+    return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json' });
   }
   if (url.pathname === '/app.js') return send(res, 200, APP_JS, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'max-age=300' });
 
   const scoped = /^\/u\/([A-Za-z0-9_-]{6,32})(\/.*)?$/.exec(url.pathname);
   const hereAccount = scoped ? accountOf(req, scoped[1] ?? '') : undefined;
   const sub = scoped ? (scoped[2] ?? '/') : undefined;
+
+  // The protected pages: /u/<a>/... decides for that account, the bare path for the only one.
+  const protectedPath = scoped ? (hereAccount ? sub : undefined) : url.pathname;
+  if (protectedPath === '/attribute-protected') {
+    return protect(req, res, hereAccount, protectedPath, 'read', 'attribute-protected', 'attr1', (decision) => {
+      const what = `<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts's PIP for it: it is not in your grant or its ID token assertion.</small></p>`;
+      if (decision.isPermit()) {
+        return { title: 'Attribute-protected', body: `<h1>Allowed</h1><p class="notice">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>${what}` };
+      }
+      if (decision.kind === 'Deny') {
+        return { title: 'Forbidden', body: `<h1>Not allowed</h1><p class="problem">The PEP denied it: ${esc(decision.why)}</p>${what}` };
+      }
+      return { title: 'No decision', body: `<h1>No decision</h1><p class="problem">The PEP could not decide: ${esc(decision.why)}</p>${what}` };
+    });
+  }
+  const order = protectedPath ? /^\/orders\/([^/]+)$/.exec(protectedPath) : null;
+  if (order?.[1]) {
+    const id = order[1];
+    const action = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
+    return protect(req, res, hereAccount, protectedPath!, action, 'order', id, (decision) => {
+      if (decision.isPermit()) {
+        return { title: 'Order', body: `<h1>Order ${esc(id)}</h1><p>The PEP permitted <code>${esc(action)}</code>.</p>` };
+      }
+      if (decision.kind === 'Deny') {
+        return { title: 'Forbidden', body: `<h1>Not allowed</h1><p>The PEP denied <code>${esc(action)}</code> on order ${esc(id)}: ${esc(decision.why)}</p>` };
+      }
+      return { title: 'No decision', body: `<h1>No decision</h1><p>The PEP could not decide: ${esc(decision.why)}</p>` };
+    });
+  }
 
   if (scoped && !hereAccount) {
     if (sub === '/api/signals') return send(res, 401, JSON.stringify({ signedIn: false }), { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -589,7 +855,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/' && method === 'GET') {
     const first = accountsOf(req)[0];
     if (first) {
-      res.writeHead(303, { location: `/u/${first.session.account}/${url.searchParams.get('gone') ? '?gone=1' : ''}`, 'cache-control': 'no-store' });
+      const carried = url.searchParams.get('gone') ? '?gone=1' : url.searchParams.get('again') ? '?again=1' : '';
+      res.writeHead(303, { location: `/u/${first.session.account}/${carried}`, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -599,11 +866,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const session = hereAccount?.session;
     const gnap = tryClient();
     const problem = gnap ? undefined : `The GNAP client is not configured yet: ${gnapError ?? 'the key could not be read'}. Run npm run generate-key, then npm run configure-iya-sts.`;
-    const tab = url.searchParams.get('tab') === 'events' ? 'events' : 'identity';
+    const tab = chosenTab(url.searchParams.get('tab'));
     const notice = url.searchParams.get('verify') === 'sent'
-      ? 'Verification event requested; it shows in the log within a few seconds.'
+      ? 'Asked for a verification event; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The transmitter refused the verification request; see the demo\'s log.' : undefined;
-    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.' : undefined;
+    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
+      : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;
     return send(res, 200, home(session, gnap, gone && !session ? gone : problem, tab, notice, accountsOf(req), gone), session ? {
       'content-security-policy': SIGNED_IN_CSP,
     } : {});
@@ -618,17 +886,22 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         ...(person?.sub ? { expectedSub: person.sub } : {}),
         ...(person?.sub && person.iss ? { user: { sub_ids: [{ format: 'iss_sub', iss: person.iss, sub: person.sub }] } } : {}),
       });
-      if ('grant' in started) {
-        const placed = await placeSession(cookies(req).aset, started.grant.subject ?? { sub: 'unknown', claims: {}, assertionVerified: false }, started.grant);
-        res.writeHead(303, { location: `/u/${placed.account}/`, 'set-cookie': placed.setCookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-        res.end();
-        return;
-      }
-      const before = unseal<PendingCookie>(cookies(req).gpending)?.ids ?? [];
-      const ids = [started.pending.id, ...before].slice(0, 3);
       const setNow = cookies(req).aset;
-      const pending = cookie('gpending', sealed({ ids, ...(setNow && accountSets.has(setNow) ? { set: setNow } : {}) }), { path: '/callback', maxAge: 600 });
-      res.writeHead(302, { location: started.redirectUrl, 'set-cookie': pending, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
+      const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
+      // A grant issued with no interaction is held, not placed, until the browser comes back to the
+      // callback with the pending cookie that names it (see DIRECT GRANTS above).
+      const id = 'grant' in started ? holdGrant(started.grant) : started.pending.id;
+      const earlier = unseal<PendingCookie>(cookies(req).gpending);
+      const ids = [id, ...(earlier?.ids ?? [])].slice(0, 3);
+      const pending = cookie('gpending', sealed({ ids, ...(set ? { set } : {}) }), { maxAge: 600 });
+      const setCookies = [pending];
+      if (set) {
+        const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
+        setCookies.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
+      }
+      const location = 'grant' in started ? `/callback?held=${encodeURIComponent(id)}` : started.redirectUrl;
+      res.writeHead('grant' in started ? 303 : 302, { location, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end();
     } catch (err) {
       const what = explain(err);
@@ -641,14 +914,48 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/callback' && method === 'GET') {
     const gnap = client();
     const pending = unseal<PendingCookie>(cookies(req).gpending);
-    const clearPending = cookie('gpending', '', { path: '/callback', maxAge: 0 });
+    const clearPending = cookie('gpending', '', { maxAge: 0 });
     try {
-      const done = await gnap.finishRedirect(url.searchParams, { allowedIds: pending?.ids ?? [] });
+      const held = url.searchParams.get('held');
+      const done = held !== null
+        ? takeHeld(held, pending?.ids ?? [])
+        : await gnap.finishRedirect(url.searchParams, { allowedIds: pending?.ids ?? [] });
       if (!done.grant.subject) throw new GnapError('validation', 'the grant has no subject');
-      const placed = await placeSession(pending?.set ?? cookies(req).aset, done.grant.subject, done.grant);
+      // From here to placeSession's write of the set there is no await, so no other callback changes
+      // the sets between this look and that write.
+      const ids = pending?.ids ?? [];
+      // Only the grant this callback used leaves the cookie: another tab's sign-in can still finish.
+      const left = ids.filter((id) => id !== done.pendingId);
+      const pendingWith = (set: string | undefined) => left.length
+        ? cookie('gpending', sealed({ ids: left, ...(set ? { set } : {}) }), { maxAge: 600 })
+        : clearPending;
+      const setNow = cookies(req).aset;
+      // The browser's set, only when its cookie is the set this sign-in started from (or a callback of
+      // this browser created since): a set id planted in between is not merged into.
+      const live = pending?.set && setNow === pending.set && accountSets.has(pending.set) ? pending.set : undefined;
+      if (!live && siblingPlaced(ids)) {
+        // Another sign-in from this browser created its first set a moment ago and this callback did
+        // not see it yet. The browser keeps that one; this person is not signed in here.
+        claimedPending.delete(done.pendingId);
+        console.log(`sign-in of ${who(done.grant.subject)} not kept: another sign-in in the same browser finished at the same moment`);
+        res.writeHead(303, { location: '/?again=1', 'set-cookie': pendingWith(pending?.set), 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+        res.end();
+        return;
+      }
+      if (!live && setNow && accountSets.has(setNow)) {
+        // The browser holds a set this sign-in did not start from: planted, or changed by a sign-in
+        // started at the same moment. It is neither joined nor replaced.
+        throw new GnapError('validation', 'this browser\'s accounts changed while the sign-in was under way; start it again');
+      }
+      roomForSession();
+      const into = live ?? newSet();
+      // The browser's first set: its other outstanding grants are claimed, so a callback of theirs
+      // that finishes before this response reaches the browser is not placed in a second set.
+      if (!live) claim(ids, into);
+      const placed = await placeSession(into, done.grant.subject, done.grant);
       res.writeHead(303, {
         location: `/u/${placed.account}/`,
-        'set-cookie': [clearPending, placed.setCookie],
+        'set-cookie': [pendingWith(placed.setId), placed.setCookie],
         'cache-control': 'no-store',
         'referrer-policy': 'no-referrer',
       });
@@ -665,8 +972,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     try {
       const gnap = client();
       const text = await readBody(req);
-      const done = await gnap.finishPush(text ? JSON.parse(text) as unknown : undefined);
-      if (done.grant.subject) rememberGrant(done.grant);
+      await gnap.finishPush(text ? JSON.parse(text) as unknown : undefined);
+      startReceiver();
       res.writeHead(204, { 'cache-control': 'no-store' });
       res.end();
     } catch (err) {

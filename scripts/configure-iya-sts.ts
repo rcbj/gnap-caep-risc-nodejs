@@ -8,14 +8,19 @@
  *      The management calls below do not use that file: they skip verification;
  *   2. the application, in the realm the grant endpoint names: kind gnap-client, protocol gnap, the
  *      public key from the configuration (mutual TLS sends the certificate as PEM), the finish URI,
- *      redirect as the only start mode, gnapBearerTokens FALSE, and oauthAllowedScope from `access`.
+ *      redirect as the only start mode, gnapBearerTokens FALSE, gnapSkipInteraction TRUE (the stream is
+ *      polled with the application's own client-only grant), and oauthAllowedScope from `access`.
  *      A re-run does not send the key again. No class_id and no browser origin;
  *   3. membership of SSF_READ and SSF_MANAGE for whichever of ssf.read and ssf.manage `access` names,
  *      and authn.multipleAccounts so one browser can hold several people. `signals: false` ignores
  *      those two rights even when they are still listed, and does not need a transmitter;
  *   4. a test user, gnap-demo-user, in the groups ssf-read and ssf-manage when those rights remain.
  *      A password iya-sts generates for it is written to demo/generated/<user>.password (mode 0600),
- *      never printed; only that path is.
+ *      never printed; only that path is. The user is given the directory attribute attr1=abc123;
+ *   5. with --pep, the embedded PEP (steps 2 to 6 of docs/remote-pep.md): a service account in
+ *      remote-peps, its own P-256 key at generated/pep-key.pem (mode 0600, never printed), the
+ *      catalogue row subject.acr, the application's own orders policy, and a pep section in the
+ *      configuration. Under PKI mutual TLS the realm issues the GNAP client's certificate.
  *
  * The key is written by `npm run generate-key`, not by this script.
  *
@@ -28,8 +33,10 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { closeSync, fchmodSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, fchmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GnapClient, publicKeyObject } from '../packages/gnap-caep-risc-nodejs/src/index.ts';
 import { send } from '../packages/gnap-caep-risc-nodejs/src/http.ts';
@@ -43,6 +50,21 @@ export const SSF_ROLES = [
   { scope: 'ssf.manage', role: 'SSF_MANAGE', group: 'ssf-manage' },
 ] as const;
 
+/** `--pep`: the demo's embedded PEP. A bare `--pep` is local. */
+export const PEP_MODES = ['central', 'local'] as const;
+export const PEP_NAME = 'pep-gnap-demo';
+/** Beside the configuration. `.dockerignore` keeps it out of the image. */
+export const PEP_KEY = 'generated/pep-key.pem';
+export const PEP_GROUP = 'remote-peps';
+export const PEP_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
+export const ACR_ATTRIBUTE = 'urn:example:acr';
+export const TEST_ATTRIBUTE = 'attr1';
+export const TEST_ATTRIBUTE_VALUE = 'abc123';
+export const TEST_ATTRIBUTE_ID = `urn:sts:xacml:attribute:${TEST_ATTRIBUTE}`;
+export const ATTRIBUTE_PROTECTED = 'attribute-protected';
+/** PolicyIds this script writes. Any other PolicyId is left alone. */
+export const OWN_POLICY_IDS = ['urn:example:gnapdemo-orders'] as const;
+
 /** The realm setting that lets one browser hold several signed-in people. */
 export const MULTIPLE_ACCOUNTS = { key: 'authn.multipleAccounts', value: true } as const;
 
@@ -54,6 +76,7 @@ export function adminTls(): { rejectUnauthorized: false } {
 export function usage(): string {
   return `Usage: node scripts/configure-iya-sts.ts [--config path] [--idp url] [--public-url url]
                                         [--test-user name | --no-test-user] [--dry-run]
+                                        [--pep [central|local]] [--pep-name name]
 
   --config        The demo's GNAP configuration (default: demo/gnap.json)
   --idp           iya-sts's base URL; the realm's, e.g. https://host/realm/acme, for a trust realm
@@ -68,6 +91,10 @@ export function usage(): string {
                   variable set, an existing user's password is replaced.
   --no-test-user  Do not create a test user.
   --dry-run       Print what would be done, and send nothing.
+  --pep           Also set up the embedded PEP (steps 2 to 6 of docs/remote-pep.md).
+                  central asks iya-sts each time; local (the default when the mode is
+                  left out) decides in process. Writes a pep section into the configuration.
+  --pep-name      The PEP's service account (default: ${PEP_NAME}).
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET.
 Run npm run generate-key before a real run, so the public key exists.`;
@@ -84,6 +111,9 @@ export interface Args {
   help: boolean;
   /** Set when --idp was given, so the file's grant endpoint does not replace it. */
   idpGiven: boolean;
+  /** Empty unless `--pep` was given. A bare `--pep` is `local`. */
+  pep: '' | 'central' | 'local';
+  pepName: string;
 }
 
 export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Args {
@@ -96,6 +126,8 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
     dryRun: false,
     help: false,
     idpGiven: Boolean(env.IYA_STS_URL),
+    pep: '',
+    pepName: PEP_NAME,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -115,7 +147,15 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
     } else if (arg === '--test-user') out.testUser = value().trim();
     else if (arg === '--no-test-user') out.testUser = '';
     else if (arg === '--dry-run') out.dryRun = true;
-    else throw new Error(`Unknown argument ${arg}\n${usage()}`);
+    else if (arg === '--pep') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) out.pep = value() as Args['pep'];
+      else out.pep = 'local';
+      if (out.pep !== 'central' && out.pep !== 'local') throw new Error(`--pep is central or local, not ${out.pep}\n${usage()}`);
+    } else if (arg === '--pep-name') {
+      out.pepName = value().trim();
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(out.pepName)) throw new Error('--pep-name is letters, digits, dot, dash or underscore');
+    } else throw new Error(`Unknown argument ${arg}\n${usage()}`);
   }
   if (out.idp) {
     const u = new URL(out.idp);
@@ -220,6 +260,9 @@ export function applicationFields(files: DemoFiles, keyJson: string, includeKey:
     gnapFinishUri: [files.finishUri],
     gnapInteractionStartModes: files.interactionStart,
     gnapBearerTokens: 'FALSE',
+    // The Shared Signals stream is polled with the application's own client-only grant, never a
+    // person's: iya-sts issues one without interaction only to an application marked this way.
+    gnapSkipInteraction: 'TRUE',
     ...(files.displayUri ? { gnapDisplayUri: files.displayUri } : {}),
     oauthAllowedScope: files.scopes,
   };
@@ -321,7 +364,7 @@ export function planFor(files: DemoFiles, base: string, testUser: string, keyJso
   return calls;
 }
 
-async function json(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }) {
+async function json(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }, tolerate: readonly number[] = []) {
   const answer = await send(url, init, adminTls(), 'config');
   let body: Record<string, unknown> = {};
   try {
@@ -329,14 +372,16 @@ async function json(url: string, init: { method?: string; headers?: Record<strin
   } catch {
     throw new Error(`${init.method ?? 'GET'} ${url} answered ${answer.status} with non-JSON: ${answer.body.slice(0, 300)}`);
   }
-  if (answer.status === 401 || answer.status === 403) throw new Error(`${init.method ?? 'GET'} ${url} answered ${answer.status}: ${JSON.stringify(body).slice(0, 300)}`);
+  if ((answer.status === 401 || answer.status === 403) && !tolerate.includes(answer.status)) {
+    throw new Error(`${init.method ?? 'GET'} ${url} answered ${answer.status}: ${JSON.stringify(body).slice(0, 300)}`);
+  }
   return { status: answer.status, body };
 }
 
 const errorsOf = (body: Record<string, unknown>) => ([] as unknown[]).concat(body.errors ?? []).map(String);
 
-async function mintAdminToken(base: string, secret: string): Promise<string> {
-  const form = new URLSearchParams({ grant_type: 'client_credentials', scope: 'admin:read admin:write', resource: `${base}/admin-api` });
+async function mintAdminToken(base: string, secret: string, scope = 'admin:read admin:write'): Promise<string> {
+  const form = new URLSearchParams({ grant_type: 'client_credentials', scope, resource: `${base}/admin-api` });
   const reply = await json(`${base}/oauth2/token`, {
     method: 'POST',
     headers: {
@@ -381,6 +426,361 @@ export function writePrivate(path: string, text: string): void {
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * ALFA for the demo application's own policy:
+ * `read` on an `order` is `readEffect` (`permit` also needs the subject's acr);
+ * `read` on `attribute-protected` is permitted when attr1 is abc123;
+ * anything else is denied.
+ */
+export function ordersPolicy(namespace = 'gnapdemo', readEffect = 'permit'): string {
+  const condition = readEffect === 'permit' ? '            condition integerGreaterThan(stringBagSize(acr), 0)\n' : '';
+  return (
+    `namespace ${namespace} {\n`
+    + '    attribute act { category = actionCat\n'
+    + '        id = "urn:oasis:names:tc:xacml:1.0:action:action-id" type = string }\n'
+    + '    attribute rtype { category = resourceCat\n'
+    + '        id = "urn:sts:xacml:authzen:resource-type" type = string }\n'
+    + `    attribute acr { category = subjectCat id = "${ACR_ATTRIBUTE}" type = string }\n`
+    + `    attribute ${TEST_ATTRIBUTE} { category = subjectCat id = "${TEST_ATTRIBUTE_ID}" type = string }\n`
+    + `    policy ${namespace}Orders {\n`
+    + `        id = "urn:example:${namespace}-orders"\n`
+    + '        apply firstApplicable\n'
+    + '        rule readOrder {\n'
+    + `            ${readEffect}\n`
+    + '            target clause act == "read"\n'
+    + '            target clause rtype == "order"\n'
+    + condition
+    + '        }\n'
+    + '        rule readAttributeProtected {\n'
+    + '            permit\n'
+    + '            target clause act == "read"\n'
+    + `            target clause rtype == "${ATTRIBUTE_PROTECTED}"\n`
+    + `            target clause ${TEST_ATTRIBUTE} == "${TEST_ATTRIBUTE_VALUE}"\n`
+    + '        }\n'
+    + '        rule otherwise {\n'
+    + '            deny\n'
+    + '        }\n'
+    + '    }\n'
+    + '}\n'
+  );
+}
+
+/** What --pep does, for --dry-run. No key is made and nothing is sent. */
+export function pepPlan(files: { application: string }, base: string, name: string, mode: string): string[] {
+  const app = files.application;
+  return [
+    `GET  ${base}/admin-api/users?user=${name}  # create the service account unless it exists`,
+    `POST ${base}/admin-api/users/create  # ${name}: a service account, owned by admin-write, no credential`,
+    `POST ${base}/admin-api/groups/add-member  # ${name} in ${PEP_GROUP}`,
+    `# make a P-256 key in ${PEP_KEY} beside the configuration (0600) unless one is there`,
+    `POST ${base}/admin-api/xacml/issue-pep-credential  # its certificate request, bound to ${app} (a new key or account)`,
+    `POST ${base}/admin-api/xacml/set-pep-application  # or, with both kept, the binding to ${app} again`,
+    `POST ${base}/admin-api/xacml/authzen/set-attribute  # subject.acr -> ${ACR_ATTRIBUTE}`,
+    `POST ${base}/admin-api/applications/fga-create-policy  # ${app}'s own policy, unless it has one`,
+    `POST ${base}/admin-api/xacml/import-alfa  # the demo policy into it (when ${app} enforces none yet, or this script's own)`,
+    `POST ${base}/admin-api/applications/fga-enable  # ${app} enforces its own policy; the realm root is untouched`,
+    `POST ${base}/admin-api/applications/add  # ${PEP_EVENT} in ssfAllowedEvents, only if ${app} restricts them`,
+    `# write "pep": {"name": "${name}", "mode": "${mode}", "assertionKey": "${PEP_KEY}"} into the configuration`,
+  ];
+}
+
+export interface AdminReply {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+/** path, body, method, and whether the call needs the admin:security token. */
+export type AdminApi = (path: string, body?: unknown, method?: string, security?: boolean) => Promise<AdminReply>;
+
+const asRecord = (value: unknown): Record<string, unknown> => (
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+);
+
+/**
+ * The realm's custom attribute attr1, and the test user's value of it. Defining it needs
+ * admin:security. A Security Administrator refusal is not fatal; the value is tried either way.
+ * Answers whether the test user now holds the value.
+ */
+export async function setTestAttribute(api: AdminApi, user: string): Promise<boolean> {
+  let defined: AdminReply;
+  try {
+    defined = await api('/policies/define-person-attribute', {
+      name: TEST_ATTRIBUTE,
+      label: 'Attribute 1',
+      syntax: 'string',
+      multiValued: false,
+      description: "The demo's attribute-protected resource is permitted when this is abc123.",
+    }, 'POST', true);
+  } catch (err) {
+    const text = (err as Error).message ?? String(err);
+    if (!text.includes('403') || !text.toLowerCase().includes('security administrator')) throw err;
+    defined = { status: 403, body: { errors: ['Only a Security Administrator may make this change'] } };
+  }
+  const words = errorsOf(defined.body).join(' ').toLowerCase();
+  const notAllowed = defined.status === 403 && words.includes('security administrator');
+  if (!notAllowed && !(defined.status === 200 && defined.body.ok !== false)) {
+    if (!words.includes('already') && !words.includes('exists')) {
+      throw new Error(`defining the custom attribute ${TEST_ATTRIBUTE}: refused (${defined.status}): ${JSON.stringify(defined.body).slice(0, 400)}`);
+    }
+  }
+  let answered: AdminReply;
+  try {
+    answered = await api('/users/set-attribute', { user, attribute: TEST_ATTRIBUTE, value: TEST_ATTRIBUTE_VALUE });
+  } catch (err) {
+    answered = { status: 0, body: { errors: [(err as Error).message ?? String(err)] } };
+  }
+  if (answered.status === 200 && answered.body.ok !== false) {
+    console.log(`${user} has ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE} (a custom attribute of the realm).`);
+    return true;
+  }
+  if (notAllowed) {
+    console.log(`The custom attribute ${TEST_ATTRIBUTE} is not defined, and this credential cannot define it:`);
+    console.log('sts-api-client no longer holds SECURITY_ADMIN here (iya-sts seeds it there; an operator took it');
+    console.log('out). Put it back on Roles, or sign in to the console as a Security Administrator');
+    console.log('(the bootstrap administrator is), open Directory > Policies > Attribute policy > Custom');
+    console.log(`attributes, and add ${TEST_ATTRIBUTE} (label "Attribute 1", syntax string, one value). Then run`);
+    console.log(`this script again to give ${user} ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE}.`);
+  } else {
+    console.log(`${user} does not have ${TEST_ATTRIBUTE} yet: ${errorsOf(answered.body).join(' ').slice(0, 300)}`);
+  }
+  return false;
+}
+
+/** A P-256 key made with openssl, created 0600. It is never printed. */
+export function makePepKey(keyFile: string): void {
+  mkdirSync(dirname(keyFile), { recursive: true });
+  const previous = process.umask(0o077);
+  try {
+    execFileSync('openssl', ['genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', keyFile], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    throw new Error('openssl could not make the PEP\'s key (is openssl installed?)');
+  } finally {
+    process.umask(previous);
+  }
+  chmodSync(keyFile, 0o600);
+}
+
+/** The key's certificate request, the only thing about it that is sent. */
+export function pepCsr(keyFile: string, name: string): string {
+  const work = mkdtempSync(join(tmpdir(), 'gnap-pep-csr-'));
+  try {
+    const csr = join(work, 'pep.csr');
+    try {
+      execFileSync('openssl', ['req', '-new', '-key', keyFile, '-subj', `/CN=${name}`, '-out', csr], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      throw new Error('openssl could not make the PEP\'s certificate request from its key');
+    }
+    return readFileSync(csr, 'utf8');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/** An /admin-api act that worked, or one refused only because it is already so. Answers whether it changed something. */
+function accepted(answer: AdminReply, what: string, allow = ''): boolean {
+  const body = answer.body;
+  if (answer.status === 200 && body.ok !== false) return true;
+  const words = `${errorsOf(body).join(' ')} ${String(body.why ?? '')}`.toLowerCase();
+  if (allow && words.includes(allow)) return false;
+  throw new Error(`${what}: refused (${answer.status}): ${JSON.stringify(body).slice(0, 400)}`);
+}
+
+/** The configuration's pep section. Any other member already there is kept. */
+export function writePepSection(configPath: string, name: string, mode: string): void {
+  const raw = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  const section = asRecord(raw.pep);
+  section.name = name;
+  section.mode = mode;
+  section.assertionKey = PEP_KEY;
+  raw.pep = section;
+  writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`);
+}
+
+async function fgaOf(api: AdminApi, app: string): Promise<{ page: Record<string, unknown>; fga: Record<string, unknown> }> {
+  const answer = await api(`/applications?application=${encodeURIComponent(app)}`, undefined, 'GET');
+  const page = asRecord(answer.body.page);
+  return { page, fga: asRecord(page.fga) };
+}
+
+/** docs/remote-pep.md steps 2 to 6. An account, a key, and a policy already there are kept. */
+export async function setupPep(api: AdminApi, files: { application: string }, configPath: string, name: string, mode: string): Promise<void> {
+  const app = files.application;
+  const found = await api(`/users?user=${encodeURIComponent(name)}`, undefined, 'GET');
+  const madeAccount = found.body.known !== true;
+  if (madeAccount) {
+    accepted(await api('/users/create', {
+      username: name,
+      invent: false,
+      credential: 'none',
+      serviceAccount: true,
+      owners: ['admin-write'],
+      attributes: { cn: name, displayName: name },
+    }), `creating the service account ${name}`);
+    console.log(`Created the PEP's service account ${name}.`);
+  } else {
+    console.log(`The PEP's service account ${name} already exists.`);
+  }
+  accepted(await api('/groups/add-member', { group: PEP_GROUP, member: name }), `adding ${name} to ${PEP_GROUP}`);
+  const keyFile = resolve(dirname(resolve(configPath)), PEP_KEY);
+  const madeKey = !existsSync(keyFile);
+  if (madeKey) {
+    makePepKey(keyFile);
+    console.log(`Generated the PEP's P-256 key in ${keyFile} (readable by you only).`);
+  }
+  if (madeKey || madeAccount) {
+    accepted(await api('/xacml/issue-pep-credential', {
+      name, csr: pepCsr(keyFile, name), application: app,
+    }), 'certifying the PEP\'s key');
+    console.log(`Certified the PEP's ${madeKey ? 'new' : 'existing'} key and bound ${name} to ${app}.`);
+  } else {
+    accepted(await api('/xacml/set-pep-application', { name, application: app }), `binding ${name} to ${app}`);
+    console.log(`Kept the PEP's key; ${name} is bound to ${app}.`);
+  }
+  accepted(await api('/xacml/authzen/set-attribute', {
+    object: 'subject', property: 'acr', attributeId: ACR_ATTRIBUTE,
+  }), 'the catalogue row subject.acr');
+  let { page, fga } = await fgaOf(api, app);
+  const policyOf = asRecord(fga.policy);
+  const currentId = String(policyOf.policyId ?? '');
+  const own = (OWN_POLICY_IDS as readonly string[]).includes(currentId);
+  if (fga.enforced === true && !own) {
+    console.log(`${app} already enforces a policy of its own (${currentId || 'unnamed'}); it is left as it is.`);
+  } else if (fga.enforced === true) {
+    const policy = String(policyOf.name || fga.reference || '');
+    accepted(await api('/xacml/import-alfa', { name: policy, alfa: ordersPolicy() }), `writing ${policy}`);
+    console.log(`${app} enforces this script's policy ${policy}; it now holds the current version.`);
+  } else {
+    accepted(await api('/applications/fga-create-policy', { application: app }), `${app}'s own policy`, 'already');
+    ({ page, fga } = await fgaOf(api, app));
+    const created = asRecord(fga.policy);
+    const policy = String(created.name || fga.reference || '');
+    if (!policy) throw new Error(`${app}'s page names no policy of its own: ${JSON.stringify(fga).slice(0, 300)}`);
+    accepted(await api('/xacml/import-alfa', { name: policy, alfa: ordersPolicy() }), `writing ${policy}`);
+    accepted(await api('/applications/fga-enable', { application: app }), `enforcing ${app}'s own policy`);
+    console.log(`${app} now enforces its own policy ${policy}: read on an order needs an acr; read on ${ATTRIBUTE_PROTECTED} needs ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE}; anything else is denied.`);
+  }
+  const attributes = asRecord(page.attributes);
+  const rawAllowed = attributes.ssfAllowedEvents;
+  const allowed = typeof rawAllowed === 'string' ? [rawAllowed] : Array.isArray(rawAllowed) ? rawAllowed.map(String) : [];
+  if (allowed.length > 0 && !allowed.includes(PEP_EVENT)) {
+    accepted(await api('/applications/add', {
+      application: app, attribute: 'ssfAllowedEvents', value: PEP_EVENT,
+    }), 'letting pep-policies-changed through ssfAllowedEvents', 'already');
+    console.log(`Added ${PEP_EVENT} to ${app}'s ssfAllowedEvents.`);
+  }
+  writePepSection(configPath, name, mode);
+  console.log(`Wrote a ${mode} pep section into ${configPath}.`);
+}
+
+/** Whether this realm checks a GNAP client's TLS certificate by PKI (`gnap.mtlsTrust` pki, or auto in product mode). */
+export async function mtlsTrustIsPki(api: AdminApi): Promise<boolean> {
+  const gnap = (await api('/gnap', undefined, 'GET')).body;
+  let value = 'auto';
+  const groups = asRecord(gnap.settings).groups;
+  for (const group of Array.isArray(groups) ? groups : []) {
+    const settings = asRecord(group).settings;
+    for (const setting of Array.isArray(settings) ? settings : []) {
+      if (asRecord(setting).key === 'gnap.mtlsTrust') value = String(asRecord(setting).value || 'auto');
+    }
+  }
+  if (value === 'pki') return true;
+  if (value !== 'auto') return false;
+  return String((await api('/mode', undefined, 'GET')).body.mode ?? '') === 'product';
+}
+
+/** Whether the first certificate in the file names itself as its issuer. */
+function selfSigned(certPath: string): boolean {
+  let out = '';
+  try {
+    out = execFileSync('openssl', ['x509', '-in', certPath, '-noout', '-subject', '-issuer', '-nameopt', 'RFC2253'], {
+      encoding: 'utf8',
+    });
+  } catch {
+    return false;
+  }
+  const lines: Record<string, string> = {};
+  for (const line of out.split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0) lines[line.slice(0, at)] = (line.slice(at + 1) ?? '').trim();
+  }
+  const subject = lines.subject ?? '';
+  const issuer = lines.issuer ?? '';
+  return subject !== '' && subject === issuer;
+}
+
+/**
+ * Under the PKI trust model, has the realm issue the GNAP client its TLS client certificate, writes
+ * the key (0600) and certificate where the configuration names them, and registers that key as
+ * gnapKey. The one-time password that opens the issued key is never printed. A certificate the realm
+ * already issued is kept. Answers whether a new one was issued.
+ */
+export async function issueClientCertificate(api: AdminApi, files: { application: string }, configPath: string): Promise<boolean> {
+  const configDir = dirname(resolve(configPath));
+  const pathOf = (value: unknown) => {
+    const text = String(value ?? '');
+    const relative = text.startsWith('file:') ? text.slice(5) : text;
+    return resolve(configDir, relative);
+  };
+  const raw = JSON.parse(readFileSync(configPath, 'utf8')) as { privateKey?: string; certificate?: string };
+  const keyPath = pathOf(raw.privateKey);
+  const certPath = pathOf(raw.certificate);
+  if (existsSync(certPath) && !selfSigned(certPath)) {
+    console.log('The GNAP client certificate is one the realm issued; kept.');
+    return false;
+  }
+  const password = randomBytes(24).toString('base64url');
+  const answered = await api('/applications/issue-tls-client-certificate', {
+    application: files.application,
+    password,
+    keyAlg: 'ec-p256',
+    label: 'gnap demo client',
+  });
+  const body = answered.body;
+  if (!body.ok) {
+    const rest = { ...body };
+    delete rest.files;
+    throw new Error(`issuing ${files.application} a TLS client certificate was refused: ${JSON.stringify(rest).slice(0, 400)}`);
+  }
+  const encrypted = String(asRecord(asRecord(body.files).key).text ?? '');
+  const issued = asRecord(body.certificate ?? body.issued);
+  const leaf = String(issued.certificatePem ?? '');
+  const chainRaw = issued.chainPem;
+  const chain = Array.isArray(chainRaw) ? chainRaw.map(String) : chainRaw ? [String(chainRaw)] : [];
+  if (!encrypted || !leaf) throw new Error('the issued certificate\'s answer carried no key or certificate');
+  mkdirSync(dirname(keyPath), { recursive: true });
+  mkdirSync(dirname(certPath), { recursive: true });
+  const previous = process.umask(0o077);
+  try {
+    execFileSync('openssl', ['pkey', '-passin', 'env:GNAP_CLIENT_KEY_PASSWORD', '-out', keyPath], {
+      input: encrypted,
+      env: { ...process.env, GNAP_CLIENT_KEY_PASSWORD: password },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch {
+    throw new Error('the issued key could not be opened');
+  } finally {
+    process.umask(previous);
+  }
+  chmodSync(keyPath, 0o600);
+  const pems = [leaf, ...chain.filter((pem) => pem.trim() !== '' && pem.trim() !== leaf.trim())];
+  writeFileSync(certPath, pems.map((pem) => (pem.endsWith('\n') ? pem : `${pem}\n`)).join(''));
+  const setKey = await api('/applications/set', {
+    application: files.application,
+    attribute: 'gnapKey',
+    value: keyJsonOf(configPath),
+  });
+  if (!setKey.body.ok) {
+    throw new Error(`registering the issued key as gnapKey was refused: ${JSON.stringify(setKey.body).slice(0, 300)}`);
+  }
+  console.log(`Issued ${files.application} a TLS client certificate from the realm's CA (this realm checks GNAP mTLS by PKI);`);
+  console.log(`  wrote ${keyPath} (0600) and ${certPath}, and registered the key as gnapKey.`);
+  return true;
 }
 
 /** PORT from the running gnap-demo container, when compose has one. Docker being absent is not an error. */
@@ -431,6 +831,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     for (const call of planFor(files, base, args.testUser, keyJson)) {
       console.log(`${call.method} ${call.path}  # ${call.when}: ${call.why}\n${JSON.stringify(call.body ?? {}, null, 2)}`);
     }
+    if (args.pep) {
+      for (const line of pepPlan(files, base, args.pepName, args.pep)) console.log(line);
+    }
     return;
   }
 
@@ -447,15 +850,23 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const adminSecret = process.env.ADMIN_API_CLIENT_SECRET || process.env.STS_ADMIN_API_CLIENT_SECRET || '';
   if (!adminSecret) throw new Error('neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.');
   const token = await mintAdminToken(base, adminSecret);
-  const api = (path: string, body: unknown, method = 'POST') => json(`${base}/admin-api${path}`, {
-    method,
-    headers: {
-      accept: 'application/json',
-      authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
+  let securityToken = '';
+  const api: AdminApi = async (path, body, method = 'POST', security = false) => {
+    let bearer = token;
+    if (security) {
+      if (!securityToken) securityToken = await mintAdminToken(base, adminSecret, 'admin:read admin:security');
+      bearer = securityToken;
+    }
+    return json(`${base}/admin-api${path}`, {
+      method,
+      headers: {
+        accept: 'application/json',
+        authorization: `Bearer ${bearer}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  };
 
   const plan = planFor(files, base, args.testUser, keyJson);
   const create = plan.find((call) => call.when === 'create');
@@ -473,6 +884,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
   } else {
     throw new Error(`iya-sts refused to create ${files.application}: ${JSON.stringify(created.body).slice(0, 500)}`);
+  }
+  if (files.keyProof === 'mtls' && await mtlsTrustIsPki(api)) {
+    await issueClientCertificate(api, files, args.config);
   }
 
   for (const call of plan.filter((one) => one.when === 'always' && (one.path.endsWith('/config/set') || one.path.endsWith('/roles/add-member') || one.path.endsWith('/applications/set-custom-claim')))) {
@@ -520,7 +934,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const group = (call.body as { group?: string }).group;
       console.log(`${args.testUser} ${added.body.changed === false ? 'was already' : 'is now'} in ${group}.`);
     }
+    await setTestAttribute(api, args.testUser);
   }
+  if (args.pep) await setupPep(api, files, args.config, args.pepName, args.pep);
   console.log(`application: ${files.application}`);
   console.log(`grant:       ${files.grantEndpoint}`);
   console.log(`finish:      ${files.finishUri}`);

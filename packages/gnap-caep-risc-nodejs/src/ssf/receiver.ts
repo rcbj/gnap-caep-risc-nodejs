@@ -17,6 +17,7 @@
 import { wellKnownUrls } from '../discovery.ts';
 import { GnapError } from '../errors.ts';
 import { send, type TlsOptions } from '../http.ts';
+import { applicationOf, eventStreamValue, POLICIES_CHANGED_EVENT, wantsEvents, type EmbeddedPep } from '../pep.ts';
 import { trimTrailingSlashes } from '../text.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
@@ -83,6 +84,8 @@ interface Configuration {
   jwks_uri: string;
   configuration_endpoint: string;
   verification_endpoint?: string;
+  add_subject_endpoint?: string;
+  remove_subject_endpoint?: string;
   delivery_methods_supported?: string[];
 }
 
@@ -114,6 +117,23 @@ export class SignalsReceiver {
   #errs: Record<string, { err: string; description: string }> = {};
   #inflight: Promise<boolean> | undefined;
   readonly #handlers = new Map<string, Array<(event: SignalEvent) => void | Promise<void>>>();
+  readonly #tracked = new Map<string, TrackedSession>();
+  /** Subjects the transmitter has been told to add, by their JSON. */
+  readonly #added = new Set<string>();
+  /** Subjects whose Add Subject failed, retried before the next poll. */
+  readonly #retry = new Map<string, { subject: Record<string, string>; what: string }>();
+  /** Subjects kept on the stream whoever is signed in: the application its PEP hears about. */
+  readonly #pinned = new Set<string>();
+  /** The last Add or Remove Subject queued for each subject; the next one waits for it. */
+  readonly #subjectQueue = new Map<string, Promise<void>>();
+  #starting: Promise<void> | undefined;
+  /** Bumped by every start and stop: a poll loop or a start from an earlier generation stops itself. */
+  #generation = 0;
+  #eventsRequested: string[];
+  #addSubjects = true;
+  #pep: EmbeddedPep | undefined;
+  /** The stream state a good poll restores. A failed poll reports `down` without replacing this. */
+  #pepStream: 'requested' | 'excluded' | undefined;
 
   constructor(options: SignalsReceiverOptions) {
     if (!options || typeof options.onEndSessions !== 'function') throw new GnapError('config', 'onEndSessions is required');
@@ -128,6 +148,7 @@ export class SignalsReceiver {
       transmitter: trimTrailingSlashes(options.transmitter),
     };
     this.#index = options.sessionIndex ?? new MemorySessionIndex();
+    this.#eventsRequested = [...(options.eventsRequested ?? DEFAULT_EVENTS_REQUESTED)];
   }
 
   /** The stream the receiver is polling, once started. */
@@ -135,14 +156,47 @@ export class SignalsReceiver {
     return this.#stream;
   }
 
-  /** Remembers a local session after a sign-in. */
-  async track(session: TrackedSession): Promise<void> {
-    await this.#index.add(session);
+  /** Add Subject and Remove Subject. Default true. Set before {@link SignalsReceiver.start}. */
+  setAddSubjects(addSubjects: boolean): void {
+    this.#addSubjects = addSubjects;
   }
 
-  /** Forgets a local session, after a sign-out. */
+  /**
+   * The embedded PEP whose policy events ride this stream. Call before
+   * {@link SignalsReceiver.start}. A PEP that does not want events (not
+   * local, and no Permit cache) is ignored. The application's opaque subject
+   * is added when the stream starts and is never removed.
+   */
+  usePep(pep: EmbeddedPep | undefined): void {
+    if (!pep || !wantsEvents(pep)) {
+      this.#pep = undefined;
+      return;
+    }
+    this.#pep = pep;
+    if (!this.#eventsRequested.includes(POLICIES_CHANGED_EVENT)) this.#eventsRequested.push(POLICIES_CHANGED_EVENT);
+    this.on(POLICIES_CHANGED_EVENT, (event) => {
+      try {
+        pep.onPolicyEvent?.(event.payload);
+      } catch (err) {
+        this.#options.log.error(`ssf: the PEP refused a policy event (SET ${event.jti} is still acknowledged): ${(err as Error).message}`);
+      }
+    });
+  }
+
+  /** Remembers a local session after a sign-in, and asks the transmitter to add that subject. */
+  async track(session: TrackedSession): Promise<void> {
+    const replaced = this.#tracked.get(session.localId);
+    this.#tracked.set(session.localId, session);
+    await this.#index.add(session);
+    await this.#syncSessions(replaced ? [replaced, session] : [session]);
+  }
+
+  /** Forgets a local session, after a sign-out, and removes its subject when no sign-in still maps to it. */
   async untrack(localId: string): Promise<void> {
+    const gone = this.#tracked.get(localId);
+    this.#tracked.delete(localId);
     await this.#index.remove(localId);
+    if (gone) await this.#syncSessions([gone]);
   }
 
   /** Adds a handler for one event type (`EVENT.*`), or `*` for every event. */
@@ -206,13 +260,13 @@ export class SignalsReceiver {
     if (listed.status === 200) {
       const all = Array.isArray(listed.json) ? listed.json as StreamConfig[] : listed.json ? [listed.json as StreamConfig] : [];
       const mine = all.find((stream) => stream?.delivery?.method === POLL_METHOD && stream.stream_id);
-      if (mine) return mine;
+      if (mine) return this.#withRequestedEvents(mine, endpoint);
     } else if (listed.status !== 404) {
       throw new GnapError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${JSON.stringify(listed.json).slice(0, 300)}`);
     }
     const created = await this.#call('POST', endpoint, {
       delivery: { method: POLL_METHOD },
-      events_requested: this.#options.eventsRequested,
+      events_requested: this.#eventsRequested,
       ...(this.#options.description ? { description: this.#options.description } : {}),
     });
     const stream = created.json as StreamConfig;
@@ -222,28 +276,71 @@ export class SignalsReceiver {
     return stream;
   }
 
-  /** Finds the transmitter and the stream, then polls until {@link SignalsReceiver.stop}. */
-  async start(): Promise<void> {
-    if (this.#running) return;
+  /**
+   * Finds the transmitter and the stream, then polls until {@link SignalsReceiver.stop}. Calls while
+   * a start is in progress share it; a call once polling does nothing. A {@link SignalsReceiver.stop}
+   * during the start makes it reject, and leaves nothing polling.
+   */
+  start(): Promise<void> {
+    if (this.#running) return Promise.resolve();
+    if (!this.#starting) {
+      const starting = this.#startNow(++this.#generation);
+      const clear = () => {
+        if (this.#starting === starting) this.#starting = undefined;
+      };
+      starting.then(clear, clear);
+      this.#starting = starting;
+    }
+    return this.#starting;
+  }
+
+  #stoppedWhileStarting(generation: number): void {
+    if (generation !== this.#generation) throw new GnapError('ssf', 'the receiver was stopped while it was starting');
+  }
+
+  async #startNow(generation: number): Promise<void> {
     this.#config = await this.#discover();
     await this.#jwks(true);
     this.#stream = await this.#ensureStream();
     if (!this.#stream.delivery?.endpoint_url) throw new GnapError('ssf', 'the stream has no poll endpoint_url');
+    if (this.#pep) {
+      const carried = this.#carries(this.#stream, 'events_delivered') ?? this.#carries(this.#stream, 'events_requested') ?? true;
+      this.#pepStream = carried ? 'requested' : 'excluded';
+      this.#notePep(this.#pepStream);
+    }
+    if (this.#addSubjects && this.#pep) {
+      const application = applicationOf(this.#pep);
+      if (application) {
+        const subject = { format: 'opaque', id: application };
+        this.#pinned.add(JSON.stringify(subject));
+        await this.#sync(subject, 'the application its PEP hears about');
+      }
+    }
+    // Sessions tracked before the stream was known: their subjects are added now.
+    await this.#syncSessions([...this.#tracked.values()]);
+    this.#stoppedWhileStarting(generation);
     this.#running = true;
     this.#options.log.info(`ssf: polling stream ${this.#stream.stream_id} at ${this.#stream.delivery.endpoint_url}, delivering ${(this.#stream.events_delivered ?? []).length} event type(s)`);
-    void this.#loop();
+    void this.#loop(generation);
   }
 
-  /** Stops polling. Acknowledgements not yet sent go out on the next start's first poll. */
+  /**
+   * Stops polling. A poll in flight finishes, and its loop then ends instead of scheduling another.
+   * Acknowledgements not yet sent go out on the next start's first poll.
+   */
   stop(): void {
     this.#running = false;
+    this.#generation += 1;
+    this.#starting = undefined;
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
+    this.#notePep('down');
   }
 
-  async #loop(): Promise<void> {
-    if (!this.#running) return;
+  async #loop(generation: number): Promise<void> {
+    if (!this.#running || generation !== this.#generation) return;
     let delay = this.#options.pollIntervalMs;
+    await this.#retrySubjects();
     try {
       const more = await this.pollOnce();
       if (more) delay = 0;
@@ -251,8 +348,9 @@ export class SignalsReceiver {
       this.#options.log.warn(`ssf: poll failed: ${(err as Error).message}`);
       delay = Math.min(this.#options.pollIntervalMs * 4, 60_000);
     }
-    if (this.#running) {
-      this.#timer = setTimeout(() => void this.#loop(), delay);
+    if (this.#running && generation === this.#generation) {
+      if (this.#timer) clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => void this.#loop(generation), delay);
       this.#timer.unref();
     }
   }
@@ -262,10 +360,21 @@ export class SignalsReceiver {
    * every SET not yet acknowledged, and would handle each twice.
    */
   pollOnce(): Promise<boolean> {
-    this.#inflight ??= this.#pollNow().finally(() => {
+    this.#inflight ??= this.#pollOwned().finally(() => {
       this.#inflight = undefined;
     });
     return this.#inflight;
+  }
+
+  async #pollOwned(): Promise<boolean> {
+    try {
+      const more = await this.#pollNow();
+      this.#notePep(this.#pepStream);
+      return more;
+    } catch (err) {
+      this.#notePep('down');
+      throw err;
+    }
   }
 
   async #pollNow(): Promise<boolean> {
@@ -334,7 +443,16 @@ export class SignalsReceiver {
           this.#options.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
           event.ended = false;
         }
-        if (event.ended) for (const id of sessions) await this.#index.remove(id);
+        if (event.ended) {
+          const gone: TrackedSession[] = [];
+          for (const id of sessions) {
+            const one = this.#tracked.get(id);
+            if (one) gone.push(one);
+            this.#tracked.delete(id);
+            await this.#index.remove(id);
+          }
+          await this.#syncSessions(gone);
+        }
       }
       for (const handler of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
         try {
@@ -368,4 +486,160 @@ export class SignalsReceiver {
     const answer = await this.#call('POST', endpoint, { stream_id: this.#stream!.stream_id, ...(state ? { state } : {}) });
     if (answer.status !== 200 && answer.status !== 204) throw new GnapError('ssf', `verification answered ${answer.status}`);
   }
+
+  #notePep(state: 'requested' | 'excluded' | 'down' | undefined): void {
+    if (!this.#pep || !state) return;
+    try {
+      this.#pep.setEventStream?.(eventStreamValue(state));
+    } catch (err) {
+      this.#options.log.warn(`ssf: the PEP was not told the stream is ${state}: ${(err as Error).message}`);
+    }
+  }
+
+  /** True or false when `name` is an array; undefined when it is absent or not an array. */
+  #carries(stream: StreamConfig, name: 'events_delivered' | 'events_requested'): boolean | undefined {
+    const list = stream[name];
+    if (!Array.isArray(list)) return undefined;
+    return list.includes(POLICIES_CHANGED_EVENT);
+  }
+
+  #subjectRef(session: TrackedSession): Record<string, string> | undefined {
+    if (session.person) {
+      const iss = this.#config?.issuer;
+      if (!iss) return undefined;
+      return { format: 'iss_sub', iss, sub: session.person };
+    }
+    if (session.email) return { format: 'email', email: session.email.toLowerCase() };
+    return undefined;
+  }
+
+  #subjectEndpoint(name: 'add_subject_endpoint' | 'remove_subject_endpoint'): { url: string; streamId: string } | undefined {
+    const url = this.#config?.[name];
+    const streamId = this.#stream?.stream_id;
+    if (!url || !streamId) return undefined;
+    return { url, streamId };
+  }
+
+  /** Brings the transmitter's subject list in line for each of these sessions' subjects. */
+  async #syncSessions(sessions: TrackedSession[]): Promise<void> {
+    if (!this.#addSubjects) return;
+    const seen = new Set<string>();
+    const work: Promise<void>[] = [];
+    for (const session of sessions) {
+      const subject = this.#subjectRef(session);
+      if (!subject) continue;
+      const key = JSON.stringify(subject);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      work.push(this.#sync(subject, 'a signed-in person'));
+    }
+    await Promise.all(work);
+  }
+
+  /**
+   * Queues one reconciliation of `subject` behind any already queued for it. Add Subject and Remove
+   * Subject for one subject therefore never overlap, and each looks at who is tracked when it runs:
+   * a sign-in and a sign-out racing for one person end with the subject on the stream exactly when
+   * somebody is still signed in. Never rejects.
+   */
+  #sync(subject: Record<string, string>, what: string): Promise<void> {
+    const key = JSON.stringify(subject);
+    const before = this.#subjectQueue.get(key) ?? Promise.resolve();
+    const next = before.then(() => this.#reconcile(key, subject, what));
+    this.#subjectQueue.set(key, next);
+    void next.then(() => {
+      if (this.#subjectQueue.get(key) === next) this.#subjectQueue.delete(key);
+    });
+    return next;
+  }
+
+  /** Whether any tracked session, or the PEP, still needs `key` on the stream. */
+  #wanted(key: string): boolean {
+    if (this.#pinned.has(key)) return true;
+    for (const session of this.#tracked.values()) {
+      const theirs = this.#subjectRef(session);
+      if (theirs && JSON.stringify(theirs) === key) return true;
+    }
+    return false;
+  }
+
+  async #reconcile(key: string, subject: Record<string, string>, what: string): Promise<void> {
+    if (!this.#addSubjects) return;
+    const wanted = this.#wanted(key);
+    if (wanted && !this.#added.has(key)) {
+      const where = this.#subjectEndpoint('add_subject_endpoint');
+      if (!where) return;
+      const body = { stream_id: where.streamId, subject, verified: true };
+      try {
+        const answer = await this.#call('POST', where.url, body);
+        if (answer.status === 200 || answer.status === 201 || answer.status === 204) {
+          this.#added.add(key);
+          this.#retry.delete(key);
+          return;
+        }
+        this.#retry.set(key, { subject, what });
+        this.#report(`ssf: Add Subject (${subject.format}) for ${what} on stream ${where.streamId} answered ${answer.status}: ${clip(answer.json)}; retried before the next poll`);
+      } catch (err) {
+        this.#retry.set(key, { subject, what });
+        this.#report(`ssf: Add Subject (${subject.format}) for ${what} on stream ${where.streamId} failed: ${(err as Error).message}; retried before the next poll`);
+      }
+      return;
+    }
+    if (!wanted) this.#retry.delete(key);
+    if (wanted || !this.#added.has(key)) return;
+    // Best effort, as before: a subject left on the stream only means events nobody acts on.
+    this.#added.delete(key);
+    const where = this.#subjectEndpoint('remove_subject_endpoint');
+    if (!where) return;
+    const body = { stream_id: where.streamId, subject };
+    try {
+      const answer = await this.#call('POST', where.url, body);
+      if (answer.status === 200 || answer.status === 204) return;
+      this.#report(`ssf: Remove Subject (${subject.format}) for a signed-out person on stream ${where.streamId} answered ${answer.status}: ${clip(answer.json)}`);
+    } catch (err) {
+      this.#report(`ssf: Remove Subject (${subject.format}) for a signed-out person on stream ${where.streamId} failed: ${(err as Error).message}`);
+    }
+  }
+
+  /** Tries again every Add Subject that failed. */
+  async #retrySubjects(): Promise<void> {
+    if (!this.#retry.size) return;
+    await Promise.all([...this.#retry.values()].map(({ subject, what }) => this.#sync(subject, what)));
+  }
+
+  /**
+   * A reused stream can predate an event type this receiver asks for now.
+   * PATCH merges the missing types. A refusal is reported and the stream
+   * is kept; the receiver still starts.
+   */
+  async #withRequestedEvents(stream: StreamConfig, endpoint: string): Promise<StreamConfig> {
+    const requested = Array.isArray(stream.events_requested) ? stream.events_requested
+      : Array.isArray(stream.events_delivered) ? stream.events_delivered
+        : undefined;
+    if (!requested) return stream;
+    const missing = this.#eventsRequested.filter((event) => !requested.includes(event));
+    if (!missing.length) return stream;
+    const merged = [...requested, ...missing];
+    try {
+      const answer = await this.#call('PATCH', endpoint, { stream_id: stream.stream_id, events_requested: merged });
+      const updated = answer.json as StreamConfig;
+      if (answer.status === 200 && updated?.stream_id === stream.stream_id) {
+        if (!updated.delivery && stream.delivery) updated.delivery = stream.delivery;
+        return updated;
+      }
+      this.#report(`ssf: adding ${missing.join(', ')} to stream ${stream.stream_id} answered ${answer.status}: ${clip(answer.json)}`);
+    } catch (err) {
+      this.#report(`ssf: adding ${missing.join(', ')} to stream ${stream.stream_id} failed: ${(err as Error).message}`);
+    }
+    return stream;
+  }
+
+  #report(line: string): void {
+    this.#options.log.warn(line);
+  }
+}
+
+function clip(body: unknown): string {
+  const text = typeof body === 'string' ? body : JSON.stringify(body ?? '');
+  return text.length > 300 ? text.slice(0, 300) : text;
 }

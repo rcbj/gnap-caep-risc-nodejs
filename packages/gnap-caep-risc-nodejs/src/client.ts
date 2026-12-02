@@ -15,10 +15,16 @@ import { signRequest } from './httpsig.ts';
 import { detachedJws } from './jwsd.ts';
 import { publicKeyObject, type ClientKey } from './keys.ts';
 import { readConfigFile, resolveConfig, isLoopback, type ResolvedConfig } from './config.ts';
+import {
+  decisionOf, deny, engineAccess, engineSubject, failureText, loadIyaPep, pepLiveStatus, unavailable,
+  type AccessRequest, type Decision, type EmbeddedPep,
+} from './pep.ts';
 import { personFrom, type Person } from './subject.ts';
 import type { Jwk } from './ssf/jws.ts';
 
 const FRONT_CHANNEL = ['access_token', 'id_token', 'token', 'value', 'continue', 'refresh_token'];
+/** How many revoked continuation URIs {@link GnapClient.decideGrant} remembers. */
+const REVOKED_REMEMBERED = 10_000;
 
 /** A continuation or management handle. The token is presented as `Authorization: GNAP`. */
 export interface Continuation {
@@ -72,11 +78,18 @@ export interface GrantRequestOptions {
   context?: unknown;
   /** `false` asks for no subject information. */
   subject?: boolean;
+  /**
+   * `false` offers no interaction: a client-only grant (RFC 9635 section 1.6.2), for the client
+   * acting as itself, such as a Shared Signals receiver. Combine with `subject: false`.
+   */
+  interact?: boolean;
 }
 
 export interface FinishedGrant {
   grant: Grant;
   context?: unknown;
+  /** The {@link PendingGrant.id} this finish consumed, so a caller can forget only that one. */
+  pendingId: string;
 }
 
 /** What this client refuses to do without, so a caller can show it. */
@@ -113,11 +126,20 @@ export class GnapClient {
   #jwks: Jwk[] | undefined;
   readonly #pending = new Map<string, PendingGrant>();
   readonly #used = new Set<string>();
+  readonly #revoked: string[] = [];
+  #pepReady: Promise<void> | undefined;
+  #pepStartError: string | undefined;
+  /** Rotations in flight, by management URI and token: concurrent callers share one. */
+  readonly #rotating = new Map<string, Promise<Grant>>();
+  /** The rotation each recent management handle produced, so a caller holding the old grant gets the new one. */
+  readonly #rotated = new Map<string, Grant>();
+  #jwksLoading: Promise<Jwk[]> | undefined;
 
   private constructor(config: ResolvedConfig) {
     this.config = config;
     this.#subIdFormats = [...config.subIdFormats];
     this.#assertionFormats = [...config.assertionFormats];
+    this.#startPep();
   }
 
   /** Loads `path` and the key it names. Does not discover. */
@@ -154,6 +176,11 @@ export class GnapClient {
   /** The instance identifier from the first response, once the server has issued one. */
   get instanceId(): string | undefined {
     return this.#instanceId;
+  }
+
+  /** The embedded PEP, when the configuration has a `pep` section. */
+  get pep(): EmbeddedPep | undefined {
+    return this.config.pep;
   }
 
   /** TLS for every call to the authorization server and, for mutual TLS, the client certificate. */
@@ -205,7 +232,7 @@ export class GnapClient {
       access_token: { access },
       client: this.#clientMember(),
     };
-    if (this.config.finishUri) {
+    if (this.config.finishUri && options.interact !== false) {
       body.interact = {
         start: this.config.interactionStart,
         finish: {
@@ -254,6 +281,8 @@ export class GnapClient {
       }
       throw new GnapError('validation', 'the finish redirect has no hash or interact_ref');
     }
+    // #match and the start of #finish run with no await between them, so the pending grant is
+    // removed and the hash recorded as used before any other callback can look: one finish wins.
     const pending = this.#match(hash, interactRef, options.allowedIds);
     return this.#finish(pending, interactRef, hash);
   }
@@ -289,8 +318,32 @@ export class GnapClient {
     return send(url, { method, headers: { ...(init.headers ?? {}), ...headers }, ...(init.body !== undefined ? { body: init.body } : {}) }, this.tls(), 'protocol');
   }
 
-  /** Rotates the access token (RFC 9635 section 6.1). The continuation and the subject carry over. */
-  async rotate(grant: Grant): Promise<Grant> {
+  /**
+   * Rotates the access token (RFC 9635 section 6.1). The continuation and the subject carry over.
+   * Single-flight per management handle: concurrent calls for one grant share one request, and a
+   * later call with the grant that was already rotated gets the rotation's result rather than
+   * spending the old management token a second time.
+   */
+  rotate(grant: Grant): Promise<Grant> {
+    if (!grant.manage) return Promise.reject(new GnapError('protocol', 'this access token has no manage URI'));
+    const key = `${grant.manage.uri} ${grant.manage.accessToken}`;
+    const done = this.#rotated.get(key);
+    if (done && (done.expiresAt === undefined || done.expiresAt - Date.now() > 60_000)) return Promise.resolve(done);
+    let running = this.#rotating.get(key);
+    if (!running) {
+      running = this.#rotateNow(grant).then((next) => {
+        this.#rotated.set(key, next);
+        while (this.#rotated.size > 1000) this.#rotated.delete(this.#rotated.keys().next().value!);
+        return next;
+      }).finally(() => {
+        this.#rotating.delete(key);
+      });
+      this.#rotating.set(key, running);
+    }
+    return running;
+  }
+
+  async #rotateNow(grant: Grant): Promise<Grant> {
     if (!grant.manage) throw new GnapError('protocol', 'this access token has no manage URI');
     this.#checkSameOrigin(grant.manage.uri, 'manage.uri');
     const answer = await this.#signedJson('POST', grant.manage.uri, { token: grant.manage.accessToken });
@@ -300,11 +353,71 @@ export class GnapClient {
     return next;
   }
 
-  /** Revokes the whole grant (RFC 9635 section 5.4). A 204 is success. */
+  /** Revokes the whole grant (RFC 9635 section 5.4). A 204 is success. {@link GnapClient.decideGrant} then denies it. */
   async revoke(grant: Grant): Promise<void> {
     if (!grant.continue) throw new GnapError('protocol', 'this grant has no continuation, so it cannot be revoked');
     this.#checkSameOrigin(grant.continue.uri, 'continue.uri');
     await this.#signedJson('DELETE', grant.continue.uri, { token: grant.continue.accessToken });
+    this.rememberRevoked(grant.continue.uri);
+  }
+
+  /**
+   * Decides one access for the person a grant named. With no `pep` section
+   * the answer is unavailable: nothing here permits by default. This does
+   * not throw. `httpStatus()` is 200 only for a Permit.
+   */
+  async decide(person: Person | undefined, access: AccessRequest): Promise<Decision> {
+    if (!person) return deny('the grant names no subject');
+    if (!this.config.pep) return unavailable('no pep section is configured');
+    if (this.#pepReady) await this.#pepReady;
+    if (this.#pepStartError) return unavailable(this.#pepStartError);
+    const pkg = loadIyaPep();
+    if (!pkg) return unavailable('the PEP could not decide');
+    try {
+      return decisionOf(pkg, await this.config.pep.decide(engineSubject(pkg, person), engineAccess(pkg, access)));
+    } catch (err) {
+      return unavailable(failureText(err));
+    }
+  }
+
+  /**
+   * {@link GnapClient.decide} for a grant's subject. A grant that has ended
+   * is denied without asking: no subject, one this client revoked, or one
+   * whose access token has expired. This does not throw.
+   */
+  async decideGrant(grant: Grant | undefined, access: AccessRequest): Promise<Decision> {
+    if (!grant?.subject) return deny('the grant names no subject');
+    if (grant.continue && this.#revoked.includes(grant.continue.uri)) return deny('the grant was revoked');
+    if (grant.expiresAt !== undefined && grant.expiresAt <= Date.now()) return deny("the grant's access token has expired");
+    return this.decide(grant.subject, access);
+  }
+
+  /** What `GET /live-status` puts under `pep`, when a section is configured. */
+  pepStatus(): Record<string, unknown> | undefined {
+    return pepLiveStatus(this.config.pep);
+  }
+
+  /** Records a continuation URI {@link GnapClient.decideGrant} treats as revoked. Tests call this without HTTP. */
+  rememberRevoked(uri: string | undefined): void {
+    if (!uri) return;
+    if (this.#revoked.length >= REVOKED_REMEMBERED) this.#revoked.shift();
+    this.#revoked.push(uri);
+  }
+
+  #startPep(): void {
+    const pep = this.config.pep;
+    if (!pep) return;
+    try {
+      const started = pep.start();
+      if (started && typeof (started as Promise<void>).then === 'function') {
+        this.#pepReady = Promise.resolve(started).then(() => undefined, (err: unknown) => {
+          this.#pepStartError = failureText(err);
+        });
+      }
+    } catch (err) {
+      const detail = failureText(err);
+      throw new GnapError('config', detail === 'the PEP could not decide' ? 'the PEP did not start' : detail, { cause: err });
+    }
   }
 
   /** Rotates the access token when it expires within 60 seconds, or already has. */
@@ -406,7 +519,7 @@ export class GnapClient {
     try {
       const grant = await this.#grantFrom(answer, { previousContinue: pending.continue });
       this.#expect(grant, pending.expectedSub);
-      return { grant, ...(pending.context !== undefined ? { context: pending.context } : {}) };
+      return { grant, pendingId: pending.id, ...(pending.context !== undefined ? { context: pending.context } : {}) };
     } catch (err) {
       if (err instanceof GnapError) err.context = pending.context;
       throw err;
@@ -575,8 +688,16 @@ export class GnapClient {
     }
   }
 
-  async #idTokenKeys(): Promise<Jwk[]> {
-    if (this.#jwks) return this.#jwks;
+  /** The issuer's keys, fetched once. Concurrent first callers share one fetch. */
+  #idTokenKeys(): Promise<Jwk[]> {
+    if (this.#jwks) return Promise.resolve(this.#jwks);
+    this.#jwksLoading ??= this.#fetchIdTokenKeys().finally(() => {
+      this.#jwksLoading = undefined;
+    });
+    return this.#jwksLoading;
+  }
+
+  async #fetchIdTokenKeys(): Promise<Jwk[]> {
     const metadata = await discoverOpenId(this.config.idTokenIssuer, this.tls());
     const answer = await send(metadata.jwks_uri, { headers: { accept: 'application/json' } }, this.tls(), 'discovery');
     let json: { keys?: Jwk[] };
