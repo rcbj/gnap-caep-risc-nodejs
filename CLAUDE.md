@@ -6,7 +6,7 @@ The browser library is [gnap-caep-js](https://github.com/rcbj/gnap-caep-js) (pub
 
 Documentation: <https://rcbj.github.io/gnap-caep-risc-nodejs/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite on 22.18.0 and 24.22.1.
+Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. The engines field still allows 22.18.
 
 ## Layout
 
@@ -56,7 +56,7 @@ npm run version:check
 
 The stub tests do not start iya-sts. `python3 scripts/live_iya_sts.py` does, unless `IYA_STS_URL` names one that is already running; `IYA_STS_IMAGE` starts a fresh container from that image instead of cloning and building `main`. It copies the checkout to a scratch build context, builds the `tools` stage image there, and generates the key and runs `scripts/configure-iya-sts.ts` in it, which write the client key, its certificate and the `tlsCa` chain into the context's `demo/generated`. Then it builds the demo image, checks it carries that chain (and nothing else from `demo/generated`), and runs it on `LIVE_DEMO_PORT` (default 18647) with host networking, only the client key and certificate mounted (one file each) and `TLS_CA_REFRESH=0`. It never rewrites `tlsCa` or fetches the CA for the demo. It signs in through `/authn-api`, emits credential-change and then session-revoked, and checks both on `GET /live-status`. iya-sts is published on `127.0.0.1:LIVE_STS_PORT` (default 18547). Use a fresh iya-sts for every run: a second registration of the same application keeps the old key. It never binds port 3000, 8081, or 18481 to 18495. `.github/workflows/nightly.yml` runs the unit suite and this script at 06:00 UTC (`0 6 * * *`) and on demand.
 
-`.github/workflows/tests.yml` also builds the demo image and checks what it serves. That job publishes host port 3000. Do not run it while a demo is already bound there. The in-process commands above do not need the container.
+`.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image and checks what it serves. The demo job publishes host port 3000. Do not run it while a demo is already bound there.
 
 ## The iya-sts trust chain (`tlsCa`)
 

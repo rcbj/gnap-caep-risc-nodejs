@@ -7,12 +7,10 @@ title: Development and releases
 ## Tests
 
 ```sh
-npm install
-npm test
-npm run build
+docker build --target test .
 ```
 
-`npm test` runs `node:test` on the TypeScript sources: the GNAP client against a stub authorization server (HTTP message signatures, detached JWS, and mutual TLS, each verified by the stub's own reconstruction of the signed input), the interaction hash, bearer and audience refusals, the Shared Signals receiver against a stub transmitter, the setup script's plan, and the version numbering. Nothing is fetched from a network except `npm view` when a version command asks what is already published, and the tests set `NPM_PUBLISHED_VERSIONS` so they do not.
+That image runs `npm test`, the TypeScript build, and the manifest check. `npm test` runs `node:test` on the TypeScript sources: the GNAP client against a stub authorization server (HTTP message signatures, detached JWS, and mutual TLS, each verified by the stub's own reconstruction of the signed input), the interaction hash, bearer and audience refusals, the Shared Signals receiver against a stub transmitter, the setup script's plan, and the version numbering. Nothing is fetched from a network except `npm view` when a version command asks what is already published, and the tests set `NPM_PUBLISHED_VERSIONS` so they do not.
 
 `npm run build` compiles `packages/gnap-caep-risc-nodejs/src` to `dist/` with TypeScript 7, strict. The tests are not part of that compilation. Node runs them by stripping the types.
 
@@ -22,13 +20,13 @@ Node.js 22.18 or later is required to run the TypeScript sources. The published 
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `npm test`, the build, the manifests check, then the demo image: the sign-in page and its security headers |
+| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check), then the demo image: the sign-in page and its security headers |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs, and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the TypeDoc reference |
 
 The demo job generates a throwaway key and does not call `/login`. That route discovers the authorization server, and the job does not run one. The home page has to render from the key files alone.
 
-Node 24.22.1 is the image and one of the two CI versions (the 21 October 2026 security release). 22.18.0 is the other.
+The suite image is Node 26.13.1. Node.js 22.18 remains the oldest the engines field allows.
 
 ## Branches
 
