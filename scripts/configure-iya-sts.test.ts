@@ -52,7 +52,7 @@ describe('configure-iya-sts', () => {
   it('registers a GNAP client and does not send the key again when the application exists', () => {
     const files = filesOf(config, 'http://localhost:3000');
     const keyJson = JSON.stringify({ proof: 'mtls', cert: 'PEM' });
-    const plan = planFor(files, 'https://localhost:8081', 'gnap-demo-user', keyJson);
+    const plan = planFor(files, 'https://localhost:8081', 'gnap-caep-risc-nodejs-demo-user', keyJson);
     const create = plan.find((call) => call.when === 'create');
     assert.ok(create);
     assert.match(create.path, /\/admin-api\/applications\/create$/);
@@ -86,8 +86,8 @@ describe('configure-iya-sts', () => {
     const roles = plan.filter((call) => call.path.endsWith('/roles/add-member')).map((call) => (call.body as { role: string }).role);
     assert.deepEqual(roles, SSF_ROLES.map((role) => role.role));
     const user = plan.find((call) => call.path.endsWith('/users/create'));
-    assert.deepEqual((user?.body as { username: string }).username, 'gnap-demo-user');
-    assert.deepEqual((user?.body as { attributes: Record<string, string> }).attributes, userAttributes('gnap-demo-user'));
+    assert.deepEqual((user?.body as { username: string }).username, 'gnap-caep-risc-nodejs-demo-user');
+    assert.deepEqual((user?.body as { attributes: Record<string, string> }).attributes, userAttributes('gnap-caep-risc-nodejs-demo-user'));
     const groups = plan.filter((call) => call.path.endsWith('/groups/add-member')).map((call) => (call.body as { group: string }).group);
     assert.deepEqual(groups, ['ssf-read', 'ssf-manage']);
     const uid = plan.find((call) => call.path.endsWith('/applications/set-custom-claim'));
@@ -115,7 +115,7 @@ describe('configure-iya-sts', () => {
     const files = filesOf(off, 'http://localhost:3000');
     assert.deepEqual(files.scopes, ['openid']);
     assert.equal(files.transmitter, undefined);
-    const plan = planFor(files, 'https://localhost:8081', 'gnap-demo-user', '{}');
+    const plan = planFor(files, 'https://localhost:8081', 'gnap-caep-risc-nodejs-demo-user', '{}');
     const roles = plan.filter((call) => call.path.endsWith('/roles/add-member'));
     assert.deepEqual(roles, []);
     const groups = plan.filter((call) => call.path.endsWith('/groups/add-member'));
@@ -129,7 +129,7 @@ describe('configure-iya-sts', () => {
     }));
     const bare = filesOf(omitted, 'http://localhost:3000');
     assert.deepEqual(bare.scopes, []);
-    assert.equal(planFor(bare, 'https://localhost:8081', 'gnap-demo-user', '{}')
+    assert.equal(planFor(bare, 'https://localhost:8081', 'gnap-caep-risc-nodejs-demo-user', '{}')
       .some((call) => call.path.endsWith('/roles/add-member') || call.path.endsWith('/groups/add-member')), false);
   });
 
@@ -175,8 +175,8 @@ describe('configure-iya-sts', () => {
     assert.equal(locked.includes('integerGreaterThan'), false);
     assert.match(locked, /rule readOrder \{\s*deny/s);
     const files = filesOf(config, 'http://localhost:3000');
-    const plan = pepPlan(files, 'https://idp.test/realm/acme', 'pep-gnap-demo', 'local');
-    assert.ok(plan.some((line) => line.includes('/users/create') && line.includes('pep-gnap-demo')));
+    const plan = pepPlan(files, 'https://idp.test/realm/acme', 'pep-gnap-caep-risc-nodejs-demo', 'local');
+    assert.ok(plan.some((line) => line.includes('/users/create') && line.includes('pep-gnap-caep-risc-nodejs-demo')));
     assert.ok(plan.some((line) => line.includes(PEP_GROUP)));
     assert.ok(plan.some((line) => line.includes(PEP_KEY) && line.includes('0600')));
     assert.ok(plan.some((line) => line.includes('issue-pep-credential')));
@@ -193,10 +193,10 @@ describe('configure-iya-sts', () => {
   it('keeps other pep members and makes a P-256 key only when asked', () => {
     const path = join(dir, 'with-pep.json');
     writeFileSync(path, `${JSON.stringify({ application: 'demo', pep: { signals: false, pollIntervalMs: 2000 } }, null, 2)}\n`);
-    writePepSection(path, 'pep-gnap-demo', 'central');
+    writePepSection(path, 'pep-gnap-caep-risc-nodejs-demo', 'central');
     const written = JSON.parse(readFileSync(path, 'utf8')) as { pep: Record<string, unknown> };
     assert.deepEqual(written.pep, {
-      signals: false, pollIntervalMs: 2000, name: 'pep-gnap-demo', mode: 'central', assertionKey: PEP_KEY,
+      signals: false, pollIntervalMs: 2000, name: 'pep-gnap-caep-risc-nodejs-demo', mode: 'central', assertionKey: PEP_KEY,
     });
     let openssl = true;
     try {

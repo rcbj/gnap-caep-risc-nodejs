@@ -27,11 +27,11 @@ Every credential the library, its demo and its embedded PEP hold, who makes each
 | **Management access token** | Key-bound token | iya-sts, with the grant | Memory only | Rotating the access token | It issued it | Comes back with each rotation |
 | **Continuation access token** | Key-bound token | iya-sts, with the pending and the finished grant | Memory only | `finishRedirect`, and `revoke` (a DELETE of the continuation URI) | It issued it | Per grant |
 | **The token for Shared Signals calls** | The GNAP access token above | — | Memory only | Stream discovery, creation, polls and verification | The `ssf.read` / `ssf.manage` rights, which the install script grants (`SSF_READ`, `SSF_MANAGE`) | Follows the access token |
-| **The test user's password** (demo only) | Password | iya-sts generates it, or you give `GNAP_DEMO_USER_PASSWORD` | `demo/generated/<user>.password`, created 0600, only when iya-sts generated it; only the path is printed | Signing in as `gnap-demo-user` | The directory | Set `GNAP_DEMO_USER_PASSWORD` and run the install script again |
+| **The test user's password** (demo only) | Password | iya-sts generates it, or you give `GNAP_DEMO_USER_PASSWORD` | `demo/generated/<user>.password`, created 0600, only when iya-sts generated it; only the path is printed | Signing in as `gnap-caep-risc-nodejs-demo-user` | The directory | Set `GNAP_DEMO_USER_PASSWORD` and run the install script again |
 
 ### The embedded PEP's credentials
 
-The PEP is a principal of its own: the service account `pep-gnap-demo` (`--pep-name`), created with no password (`credential: none`) as a service account and put in the `remote-peps` group.
+The PEP is a principal of its own: the service account `pep-gnap-caep-risc-nodejs-demo` (`--pep-name`), created with no password (`credential: none`) as a service account and put in the `remote-peps` group.
 
 | Credential | Type | Made or issued by | Where it lives | Used for | How iya-sts knows it | Rotation |
 |---|---|---|---|---|---|---|
@@ -90,7 +90,7 @@ ADMIN_API_CLIENT_SECRET=… npm run configure-iya-sts
 docker compose up --build
 ```
 
-Open <http://localhost:3000>. The setup script's test user is `gnap-demo-user`. Unless `GNAP_DEMO_USER_PASSWORD` sets its password, iya-sts generates one, and the install script writes it to `demo/generated/gnap-demo-user.password` (created mode 0600) and prints only that path, never the password.
+Open <http://localhost:3000>. The setup script's test user is `gnap-caep-risc-nodejs-demo-user`. Unless `GNAP_DEMO_USER_PASSWORD` sets its password, iya-sts generates one, and the install script writes it to `demo/generated/gnap-caep-risc-nodejs-demo-user.password` (created mode 0600) and prints only that path, never the password.
 
 `GET /live-status` is JSON for the sign-in in this browser and the Shared Signals events the demo has accepted: `signedIn`, `subject`, `receiver`, and events of `type` and `jti`. It does not include tokens.
 
