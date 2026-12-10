@@ -97,7 +97,7 @@ The section is off unless it is present. The PDP URL is derived from the grant e
 
 ```json
 "pep": {
-  "name": "pep-gnap-demo",
+  "name": "pep-gnap-caep-risc-nodejs-demo",
   "mode": "local",
   "assertionKey": "generated/pep-key.pem"
 }
@@ -208,7 +208,7 @@ ADMIN_API_CLIENT_SECRET=… node scripts/configure-iya-sts.ts --config demo/gnap
 The test user is given `attr1=abc123`. Defining that custom attribute uses one `admin:security` token. A Security Administrator refusal is not fatal: the script says what to add under Directory → Policies → Attribute policy → Custom attributes, then tries the value anyway.
 
 - **Unit.** `npm test` covers the PDP URL, the subject, ended grants, `ssf.addSubjects`, the same-key refusal, and the receiver's opaque subject and stream state. `iya-pep` is a development dependency and the PEP tests fail rather than skip without it. A child process that hides the package checks that the library still loads and answers, and that a `pep` section is refused with the message above. The manifest, the exported spec and the lockfile name the same commit. No test binds port 3000, 8081, or 18481–18495, and none starts iya-sts.
-- **Live** (`python3 scripts/live_iya_sts.py --pep`). Central, then local: `GET /orders/42` is 200, `POST` is 403, `GET /attribute-protected` is 200 for `gnap-demo-user` and 403 for `gnap-demo-denied` (`attr1=not-abc123`). The denied user's `GET /orders/42` is still 200. iya-sts's stored XACML must equal `packages/gnap-caep-risc-nodejs/test/demo_orders_policy.xml`. After the application's own policy is changed to deny `read`, local mode must apply it by `pep-policies-changed` within `PEP_FLIP_TIMEOUT` (default 30 s).
+- **Live** (`python3 scripts/live_iya_sts.py --pep`). Central, then local: `GET /orders/42` is 200, `POST` is 403, `GET /attribute-protected` is 200 for `gnap-caep-risc-nodejs-demo-user` and 403 for `gnap-caep-risc-nodejs-demo-denied` (`attr1=not-abc123`). The denied user's `GET /orders/42` is still 200. iya-sts's stored XACML must equal `packages/gnap-caep-risc-nodejs/test/demo_orders_policy.xml`. After the application's own policy is changed to deny `read`, local mode must apply it by `pep-policies-changed` within `PEP_FLIP_TIMEOUT` (default 30 s).
 - **Browser** (`python3 scripts/live_iya_sts.py --ui`). A fresh iya-sts, `--pep local`, then headless Chromium in the Dockerfile's `ui-browser` stage. The allowed user gets 200 on both pages. The denied user, in a new browser context, gets 403 on `/attribute-protected` and 200 on `GET /orders/42`. `POST /orders/42` is 403 for both. Screenshots go to `LIVE_UI_OUT`.
 
 ## See also

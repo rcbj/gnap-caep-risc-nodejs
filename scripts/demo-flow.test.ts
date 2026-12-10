@@ -18,8 +18,8 @@ import { fileURLToPath } from 'node:url';
 import { startStub, stubConfig, type Stub } from '../packages/gnap-caep-risc-nodejs/test/concurrency-stub.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ALLOWED = 'gnap-demo-user';
-const DENIED = 'gnap-demo-denied';
+const ALLOWED = 'gnap-caep-risc-nodejs-demo-user';
+const DENIED = 'gnap-caep-risc-nodejs-demo-denied';
 const PEP = 'pep-gnap-node';
 const VERIFY = 'https://schemas.openid.net/secevent/ssf/event-type/verification';
 const LONG = 3_600_000;

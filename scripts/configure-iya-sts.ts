@@ -14,7 +14,7 @@
  *   3. membership of SSF_READ and SSF_MANAGE for whichever of ssf.read and ssf.manage `access` names,
  *      and authn.multipleAccounts so one browser can hold several people. `signals: false` ignores
  *      those two rights even when they are still listed, and does not need a transmitter;
- *   4. a test user, gnap-demo-user, in the groups ssf-read and ssf-manage when those rights remain.
+ *   4. a test user, gnap-caep-risc-nodejs-demo-user, in the groups ssf-read and ssf-manage when those rights remain.
  *      A password iya-sts generates for it is written to demo/generated/<user>.password (mode 0600),
  *      never printed; only that path is. The user is given the directory attribute attr1=abc123;
  *   5. with --pep, the embedded PEP (steps 2 to 6 of docs/remote-pep.md): a service account in
@@ -52,7 +52,7 @@ export const SSF_ROLES = [
 
 /** `--pep`: the demo's embedded PEP. A bare `--pep` is local. */
 export const PEP_MODES = ['central', 'local'] as const;
-export const PEP_NAME = 'pep-gnap-demo';
+export const PEP_NAME = 'pep-gnap-caep-risc-nodejs-demo';
 /** Beside the configuration. `.dockerignore` keeps it out of the image. */
 export const PEP_KEY = 'generated/pep-key.pem';
 export const PEP_GROUP = 'remote-peps';
@@ -85,7 +85,7 @@ export function usage(): string {
                   keep their paths (default: unset; $PUBLIC_URL). Without it, a loopback finish
                   URI follows the running demo's PORT, then $PORT. A non-loopback finish URI is
                   left as written.
-  --test-user     The test user to create (default: gnap-demo-user). Its password is
+  --test-user     The test user to create (default: gnap-caep-risc-nodejs-demo-user). Its password is
                   $GNAP_DEMO_USER_PASSWORD, or one is generated and written to
                   demo/generated/<user>.password (mode 0600); only that path is printed. With that
                   variable set, an existing user's password is replaced.
@@ -122,7 +122,7 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
     idp: (env.IYA_STS_URL || '').replace(/\/+$/, ''),
     publicUrl: (env.PUBLIC_URL || 'http://localhost:3000').replace(/\/+$/, ''),
     publicUrlGiven: Boolean(env.PUBLIC_URL),
-    testUser: 'gnap-demo-user',
+    testUser: 'gnap-caep-risc-nodejs-demo-user',
     dryRun: false,
     help: false,
     idpGiven: Boolean(env.IYA_STS_URL),

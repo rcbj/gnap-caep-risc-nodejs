@@ -31,7 +31,7 @@ demo runs in its own image. Do not bind port 3000, 8081, or 18481 to 18495.
 --pep (or LIVE_PEP=1) adds the embedded PEP: the install script sets it up
 (--pep central), then /orders/42 and /attribute-protected are checked in
 central and in local mode, and a policy change must arrive by
-pep-policies-changed. A second user, gnap-demo-denied, has attr1=not-abc123.
+pep-policies-changed. A second user, gnap-caep-risc-nodejs-demo-denied, has attr1=not-abc123.
 Those runs default to ports 18558 and 18658. --ui (or LIVE_UI=1) provisions
 with --pep local and drives scripts/live_ui_browser.py in Playwright's image.
 --authzen provisions the AuthZEN table and runs scripts/authzen-live.ts in
@@ -79,7 +79,7 @@ PROFILE = {
     "generate_key": ["node", "packages/gnap-caep-risc-nodejs/src/cli.ts", "generate-key"],
     "config_file": "demo/gnap.json",
     "test_user_env": "GNAP_DEMO_USER_PASSWORD",
-    "test_user": "gnap-demo-user",
+    "test_user": "gnap-caep-risc-nodejs-demo-user",
 }
 
 
@@ -588,7 +588,7 @@ ACR_ATTRIBUTE = "urn:example:acr"
 TEST_ATTRIBUTE_VALUE = "abc123"
 TEST_ATTRIBUTE_ID = "urn:sts:xacml:attribute:" + TEST_ATTRIBUTE
 ATTRIBUTE_PROTECTED = "attribute-protected"
-DENIED_USER = "gnap-demo-denied"
+DENIED_USER = "gnap-caep-risc-nodejs-demo-denied"
 DENIED_VALUE = "not-abc123"
 SSF_GROUPS = ("ssf-read", "ssf-manage")
 POLICY_FIXTURE = ROOT / "packages" / "gnap-caep-risc-nodejs" / "test" / "demo_orders_policy.xml"
@@ -658,7 +658,7 @@ def admin_ok(client, sts_origin, token, path, body, what):
 
 
 def add_denied_user(client, sts_origin, token, password):
-    """gnap-demo-denied, in the demo's SSF groups, with attr1=not-abc123. The password is not printed."""
+    """gnap-caep-risc-nodejs-demo-denied, in the demo's SSF groups, with attr1=not-abc123. The password is not printed."""
     admin_ok(client, sts_origin, token, "/admin-api/users/create", {
         "username": DENIED_USER, "invent": False, "credential": "password",
         "password": password, "passwordConfirm": password, "attributes": user_attributes(DENIED_USER),
