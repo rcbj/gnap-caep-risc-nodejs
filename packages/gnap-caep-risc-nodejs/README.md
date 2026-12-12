@@ -79,6 +79,18 @@ With `signals` left on, `SignalsReceiver` polls one stream. `signals: false` doe
 
 `EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`, `DEFAULT_EVENTS_REQUESTED`, and `DEFAULT_ENDING_EVENTS` are the event URIs. `MemorySessionIndex` is the default index. `trackedFromPerson` builds a row from a GNAP subject.
 
+## Signature algorithms
+
+A Security Event Token, and an `id_token` assertion, is verified with node:crypto alone; the library has no cryptographic dependency. The key is chosen by `kid` from the published JWKS and must fit the algorithm. The algorithms (`SUPPORTED_JWS_ALGS` in `src/ssf/jws.ts`):
+
+- RSA: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512` (PSS salt = hash length), RSA keys of 2048 bits or more.
+- ECDSA: `ES256` (P-256), `ES384` (P-384), `ES512` (P-521), `ES256K` (secp256k1, RFC 8812). The key's `crv` must be the algorithm's curve; the signature is raw `r || s`.
+- EdDSA (RFC 8037) on **Ed25519 and Ed448**: the key's `crv` decides the curve, and an `OKP` key on another curve is not used. `Ed25519` (RFC 9864) is accepted for an Ed25519 key only.
+- ML-DSA (FIPS 204, RFC 9964 `AKP` keys): `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`. SLH-DSA (FIPS 205): `SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s`. Pure, empty context. An `AKP` key must carry the same `alg`.
+- Composite ML-DSA (draft-ietf-jose-pq-composite-sigs): `ML-DSA-44-ES256`, `ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384`, `ML-DSA-44-Ed25519` (-07), and `ML-DSA-65-Ed25519`, `ML-DSA-87-Ed448` (-03). Both ECDSA encodings are read: -07 (`0x04 || x || y`, DER signature) and -03 (`x || y`, `r || s`). Both halves must verify.
+
+HMAC and `none` are refused. ML-DSA, SLH-DSA and the composites need Node.js 24.7 or later (OpenSSL 3.5); on an older Node.js they are left off `SUPPORTED_JWS_ALGS` and such a token is refused. `test/sig-interop.test.ts` runs every algorithm against interop vectors made by iya-sts's signer (`test/fixtures/sig-interop`), through `verifyCompactJws` and through the receiver's poll, and fails if a listed algorithm has no passing vector.
+
 ## Several users at once
 
 Node runs one request at a time on one thread, but every `await` lets another request in, so the races are between awaits. The contract:
