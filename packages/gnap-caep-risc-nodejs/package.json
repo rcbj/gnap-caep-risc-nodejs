@@ -49,7 +49,7 @@
   ],
   "license": "MIT",
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=24.8.0"
   },
   "peerDependencies": {
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2"
