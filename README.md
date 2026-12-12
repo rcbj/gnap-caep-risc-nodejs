@@ -53,7 +53,7 @@ The running demo needs neither.
 
 - **`tlsCa`** (demo: `generated/idp-ca.pem`) is the iya-sts listener CA trust chain, public material. The install script writes it on every run and the demo image carries it. The library and, unless `pep.tlsCa` names another, the embedded PEP verify iya-sts with it. The host name is always checked.
 - **What iya-sts verifies:** the client instance key's proof against `gnapKey` (and, under PKI, the certificate's chain and its binding to the application); the PEP's assertion and proofs against the key `issue-pep-credential` registered.
-- **What the library verifies:** the ID token against `idTokenIssuer`'s JWKS, and each Security Event Token against the transmitter's JWKS.
+- **What the library verifies:** the ID token against `idTokenIssuer`'s JWKS, and each Security Event Token against the transmitter's JWKS: RSA, ECDSA (P-256/384/521, secp256k1), EdDSA on Ed25519 and Ed448, ML-DSA, SLH-DSA and composite ML-DSA, with node:crypto (the package README's *Signature algorithms*).
 
 ### Development and product iya-sts
 
