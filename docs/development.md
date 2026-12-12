@@ -14,19 +14,19 @@ That image runs `npm test`, the TypeScript build, and the manifest check. `npm t
 
 `npm run build` compiles `packages/gnap-caep-risc-nodejs/src` to `dist/` with TypeScript 7, strict. The tests are not part of that compilation. Node runs them by stripping the types.
 
-Node.js 22.18 or later is required to run the TypeScript sources. The published package is JavaScript and runs on Node 22.12 or later (`require()` of an ES module). The library has no runtime dependency.
+Node.js 24.8 or later is required (`engines: >=24.8.0`), for the TypeScript sources and for the published JavaScript: it is the oldest Node.js 24 whose node:crypto has every signature algorithm the library verifies (ML-DSA with a context string, SLH-DSA, Ed448, secp256k1). `require()` of the package works on it too. The library has no runtime dependency.
 
 ## Continuous integration
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check), then the demo image: the sign-in page and its security headers |
+| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the manifests check), the same suite on Node 24.8.0 (the engines floor), then the demo image: the sign-in page and its security headers |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs, and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the TypeDoc reference |
 
 The demo job generates a throwaway key and does not call `/login`. That route discovers the authorization server, and the job does not run one. The home page has to render from the key files alone.
 
-The suite image is Node 26.13.1. Node.js 22.18 remains the oldest the engines field allows.
+The suite image is Node 26.13.1. The `floor` job runs the same test stage on `node:24.8.0-alpine`, the oldest Node.js the engines field allows, so that floor stays proven.
 
 ## Branches
 
