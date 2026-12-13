@@ -20,7 +20,8 @@ The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling 
 |---|---|
 | `grantEndpoint` | Required. `https://idp.example/gnap`. `http` only with `allowInsecure`. |
 | `application` | Required. The registered application's identifier. Not sent as `class_id`. Also accepted as an ID token audience. |
-| `privateKey` | Required. PEM PKCS#8, `file:path`, `env:NAME`, or a path. |
+| `privateKey` | Required. A PEM private key (PKCS#8, SEC1 or PKCS#1) or a private JWK as JSON (AKP for ML-DSA, SLH-DSA, composites), inline, `file:path`, `env:NAME`, or a path. See [Signed by the library](#signed-by-the-library). |
+| `keyAlg` | The key proof algorithm. Default: the key's. For an RSA key: `RS256` (default), `RS384`, `RS512`, `PS256`, `PS384`, `PS512`. Post-quantum algorithms are pending rcbj/iya-sts#2709. |
 | `transmitterIssuer` | gnap-caep-js's name for the Shared Signals issuer. `ssf.transmitter` wins when both are set. Ignored when `signals` is false. |
 | `idTokenIssuer` | Issuer of subject ID tokens. Defaults to the grant endpoint's origin. |
 | `classId` | Optional. Sent as `client.class_id` only when set. The demo does not set it. |
@@ -120,30 +121,38 @@ Every signature this library verifies (a Security Event Token from the transmitt
 
 ### Signed by the library
 
-The library signs with one key, the GNAP client instance key (`privateKey`, read by `loadClientKey` in `src/keys.ts`). The algorithm is not a setting: it follows from that key, and the registered JWK carries it as `alg`.
+The library signs with one key, the GNAP client instance key (`privateKey`, read by `loadClientKey` in `src/keys.ts`, signed by `JwsSigningKey` in `src/signing-key.ts`, node:crypto alone). The algorithm follows from that key, and the registered JWK carries it as `alg`; for an RSA key, `keyAlg` picks among the six RSA algorithms. `privateKey` is a PEM (PKCS#8, SEC1 or PKCS#1) or a private JWK (AKP with `priv` for ML-DSA, SLH-DSA and the composites).
 
 | Key in `privateKey` | JWS `alg` | Signature |
 |---|---|---|
 | EC P-256 | `ES256` | ECDSA, SHA-256, raw `r` then `s` |
 | EC P-384 | `ES384` | ECDSA, SHA-384, raw `r` then `s` |
 | EC P-521 | `ES512` | ECDSA, SHA-512, raw `r` then `s` |
-| RSA | `RS256` | RSASSA-PKCS1-v1_5, SHA-256. An RSA key always signs `RS256`: there is no setting for `PS256`, `RS384` or `RS512` |
-| Ed25519 or Ed448 (`OKP`) | `EdDSA` | EdDSA, the curve of the key |
+| EC secp256k1 | `ES256K` | ECDSA, SHA-256, raw `r` then `s` |
+| RSA, 2048 bits or more | `RS256` (default), `RS384`, `RS512`, `PS256`, `PS384`, `PS512` by `keyAlg` | RSASSA-PKCS1-v1_5, or RSASSA-PSS with MGF1 of the same hash and the salt the hash length |
+| Ed25519 or Ed448 (`OKP`) | `EdDSA` | PureEdDSA, the curve of the key |
+| ML-DSA-44/65/87 (AKP) | `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` | pure ML-DSA, empty context (FIPS 204) |
+| SLH-DSA (AKP) | `SLH-DSA-SHA2-128s`, `SLH-DSA-SHAKE-128s` | pure SLH-DSA, empty context (FIPS 205) |
+| composite (AKP) | `ML-DSA-44-ES256`, `ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384`, `ML-DSA-44-Ed25519`, `ML-DSA-65-Ed25519`, `ML-DSA-87-Ed448` | draft-ietf-jose-pq-composite-sigs: -07 encoding (DER ECDSA half) for -07 keys, -03 for a key in the -03 layout |
 
-Any other key (secp256k1 or another curve, ML-DSA, SLH-DSA) is refused when the configuration is read. An X25519 or X448 key is not refused there: it is labelled `EdDSA` and fails at the first signature. No minimum RSA key size is checked.
+Refused when the configuration is read: an RSA key under 2048 bits, an EC key on any other curve (the curve is read from the key's OID, never from its size: brainpool keys are refused), X25519 and X448 keys (key agreement, not signing), other SLH-DSA parameter sets, and a `keyAlg` the key does not fit.
+
+**Post-quantum GNAP proofs are pending [rcbj/iya-sts#2709](https://github.com/rcbj/iya-sts/issues/2709)**: iya-sts refuses every post-quantum key in a GNAP key proof (`httpsig`, `jwsd`, `jws`) until that is fixed. The library signs them correctly (they verify with its own verifier, and iya-sts's FAPI verifier accepts the same signatures), but use `ES256` (the `generate-key` default), `ES384`, `EdDSA` (Ed25519) or `PS512` with iya-sts today. `GNAP_PENDING_ALGS` lists the affected algorithms.
 
 | What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
 |---|---|---|---|---|
-| GNAP key proof `httpsig`: an HTTP message signature (RFC 9421, as RFC 9635 section 7.3.1 profiles it) on every request to the authorization server and the Shared Signals transmitter (`signRequest` in `src/httpsig.ts`) | the key's algorithm from the table above: ECDSA P-256/SHA-256 (RFC 9421 `ecdsa-p256-sha256`), ECDSA P-384/SHA-384 (`ecdsa-p384-sha384`), ECDSA P-521/SHA-512, RSASSA-PKCS1-v1_5 SHA-256 (`rsa-v1_5-sha256`), Ed25519 (`ed25519`), Ed448. No `alg` parameter is sent: the verifier takes the algorithm from the registered key | used when `keyProof` is omitted and there is no `certificate` | as the table above | `keyProof: "httpsig"`. Covered components: `@method`, `@target-uri`, `content-digest` (RFC 9530 `sha-256`) when there is a body, `authorization` when a token is presented. Parameters: `created`, `nonce` (16 random bytes), `keyid` (the JWK thumbprint), `tag="gnap"`; label `sig1` |
-| GNAP key proof `jwsd`: a detached JWS (RFC 9635 section 7.3.3) in the `Detached-JWS` header (`detachedJws` in `src/jwsd.ts`) | `ES256`, `ES384`, `ES512`, `RS256`, `EdDSA` (the key's) | — | as the table above | `keyProof: "jwsd"`. Header `typ: gnap-binding-jwsd`, `alg`, `kid`, `htm`, `uri`, `created`, and `ath` (SHA-256 of the access token) when a token is presented; the payload is the base64url SHA-256 of the body |
-| GNAP key proof `mtls`: the TLS client certificate | the TLS handshake's `CertificateVerify` is signed by Node.js's TLS stack (OpenSSL), with the scheme TLS negotiates; the library itself signs nothing for this proof | used when `keyProof` is omitted and `certificate` is set | the certificate's key (EC P-256 from `generate-key` or the realm's TLS client CA) | `keyProof: "mtls"`, `certificate` |
+| GNAP key proof `httpsig`: an HTTP message signature (RFC 9421, as RFC 9635 section 7.3.1 profiles it) on every request to the authorization server and the Shared Signals transmitter (`signRequest` in `src/httpsig.ts`) | the key's JWS algorithm from the table above (RFC 9421 section 3.3.7 lets a JWS name serve; `ES512`, `ES256K`, `PS256`, `PS384`, `RS384`, `RS512` and the post-quantum names have no registered RFC 9421 name and are used that way). No `alg` parameter is sent (iya-sts forbids it): the verifier takes the algorithm from the registered JWK's `alg` | used when `keyProof` is omitted and there is no `certificate`; `ES256` from `generate-key` | as the table above | `keyProof: "httpsig"`, `privateKey`, `keyAlg`. Covered components: `@method`, `@target-uri`, `content-digest` (RFC 9530 `sha-256`) when there is a body, `authorization` when a token is presented. Parameters: `created`, `nonce` (16 random bytes), `keyid` (the JWK thumbprint), `tag="gnap"`; label `sig1` |
+| GNAP key proof `jwsd`: a detached JWS (RFC 9635 section 7.3.3) in the `Detached-JWS` header (`detachedJws` in `src/jwsd.ts`) | every algorithm in the table above (the key's) | — | as the table above | `keyProof: "jwsd"`. Header `typ: gnap-binding-jwsd`, `alg`, `kid`, `htm`, `uri`, `created`, and `ath` (SHA-256 of the access token) when a token is presented; the payload is the base64url SHA-256 of the body, attached |
+| GNAP key proof `mtls`: the TLS client certificate | the TLS handshake's `CertificateVerify` is signed by Node.js's TLS stack (OpenSSL), with the scheme TLS negotiates; the library itself signs nothing for this proof. A composite key cannot be used | used when `keyProof` is omitted and `certificate` is set | the certificate's key (EC P-256 from `generate-key` or the realm's TLS client CA) | `keyProof: "mtls"`, `certificate` |
 | The self-signed certificate made by `createSelfSignedKeyPair` and `npx gnap-caep-risc-nodejs generate-key` (`src/x509.ts`) | `ecdsa-with-SHA256` (1.2.840.10045.4.3.2), DER signature | the only one | a new EC P-256 key; keyUsage `digitalSignature` | none |
+
+The JWK thumbprint (`kid`, `keyid`) is RFC 7638 over `crv`/`kty`/`x`/`y`, `e`/`kty`/`n`, `crv`/`kty`/`x`, or for AKP keys `alg`/`kty`/`pub`. `test/outbound.test.ts` signs an `httpsig` and a `jwsd` grant request with every algorithm and verifies both with the library's own verifier, and `test/client.test.ts` runs a grant with each against the stub authorization server; with `OUTBOUND_ARTIFACTS_DIR` set the proofs are written for iya-sts's own GNAP verifier (`sig-interop-vectors/outbound/tools/sts-verify.mjs`), which accepts every classical one and refuses the post-quantum ones as rcbj/iya-sts#2709 describes.
 
 The embedded PEP's RFC 7523 assertion and its DPoP proofs are signed by the optional `iya-pep` package with `pep.assertionKey`, not by this library.
 
 ## Encryption algorithms
 
-This library performs no encryption or decryption. GNAP access tokens are opaque to it, and it never decrypts a JWE: a Security Event Token or `id_token` that is not a three-part compact JWS is refused (`verifyCompactJws`). TLS is Node.js's (`node:tls`), not the library's.
+This library performs no encryption or decryption. GNAP access tokens are opaque to it, and it never decrypts a JWE: a Security Event Token or `id_token` that is not a three-part compact JWS is refused (`verifyCompactJws`). iya-sts encrypts nothing to a GNAP client. TLS is Node.js's (`node:tls`), not the library's.
 
 **Other cryptography:** the interaction finish hash, `sha-256` only (RFC 9635 section 4.2.3, `interactionHash` in `src/hash.ts`), compared in constant time; the client's interaction nonce (24 bytes) and the HTTP signature nonce (16 bytes) from `node:crypto` `randomBytes`; `Content-Digest` `sha-256` (RFC 9530); `ath`, SHA-256; the JWK thumbprint (RFC 7638, SHA-256), which is the key's `kid` and `keyid`; a certificate's identity, `x5t#S256` (SHA-256 of the DER).
 

@@ -3,11 +3,16 @@
 // or a detached JWS. The private key stays in this process.
 //
 // A JWK's `kid` is its RFC 7638 thumbprint, and that is the signature's `keyid`, so the two cannot
-// disagree. A certificate's identity is the SHA-256 of its DER (x5t#S256). iya-sts reads a `cert`
+// disagree. The signing itself is signing-key.ts (node:crypto): RSA (2048 bits or more; RS256 by
+// default, RS384/RS512/PS256/PS384/PS512 by `keyAlg`), EC by the curve's OID (P-256 ES256, P-384
+// ES384, P-521 ES512, secp256k1 ES256K), Ed25519 and Ed448 (EdDSA), ML-DSA, SLH-DSA and the composite
+// ML-DSA algorithms (AKP keys). X25519/X448 and other curves are refused when the key is loaded.
+// iya-sts refuses post-quantum GNAP key proofs until rcbj/iya-sts#2709. A certificate's identity is the SHA-256 of its DER (x5t#S256). iya-sts reads a `cert`
 // member as PEM, with or without the header.
 
-import { createHash, createPrivateKey, createPublicKey, sign, X509Certificate, type KeyObject } from 'node:crypto';
+import { createHash, createPublicKey, X509Certificate, type KeyObject } from 'node:crypto';
 import { GnapError } from './errors.ts';
+import { JwsSigningKey, PQ_SIGNING_ALGS, jwkThumbprint as thumbprintOf } from './signing-key.ts';
 
 export type KeyProof = 'mtls' | 'httpsig' | 'jwsd';
 
@@ -18,6 +23,8 @@ export interface PublicJwk {
   y?: string;
   n?: string;
   e?: string;
+  /** The AKP public key (ML-DSA, SLH-DSA, composite). */
+  pub?: string;
   alg: string;
   kid: string;
 }
@@ -25,7 +32,10 @@ export interface PublicJwk {
 /** The key this process signs and, for mutual TLS, presents. */
 export interface ClientKey {
   proof: KeyProof;
+  /** The private key, which mutual TLS presents. A composite key's is its ML-DSA half (no TLS use). */
   privateKey: KeyObject;
+  /** What signs: the key with its algorithm fixed. */
+  signer: JwsSigningKey;
   /** Set for `httpsig` and `jwsd`. */
   jwk?: PublicJwk;
   /** The leaf, PEM. This is the `cert` member of a mutual-TLS key. */
@@ -44,34 +54,14 @@ export interface ClientKey {
   kid: string;
 }
 
-const CURVE_ALG: Record<string, string> = { 'P-256': 'ES256', 'P-384': 'ES384', 'P-521': 'ES512' };
-const HASH_OF: Record<string, string> = {
-  ES256: 'sha256', ES384: 'sha384', ES512: 'sha512',
-  RS256: 'sha256', RS384: 'sha384', RS512: 'sha512',
-  PS256: 'sha256', PS384: 'sha384', PS512: 'sha512',
-};
-
-/** RFC 7638 thumbprint. Member order is the lexicographic order the RFC requires. */
-export function jwkThumbprint(jwk: { kty: string; crv?: string; x?: string; y?: string; n?: string; e?: string }): string {
-  let canonical: string;
-  if (jwk.kty === 'EC') canonical = JSON.stringify({ crv: jwk.crv, kty: 'EC', x: jwk.x, y: jwk.y });
-  else if (jwk.kty === 'RSA') canonical = JSON.stringify({ e: jwk.e, kty: 'RSA', n: jwk.n });
-  else if (jwk.kty === 'OKP') canonical = JSON.stringify({ crv: jwk.crv, kty: 'OKP', x: jwk.x });
-  else throw new GnapError('config', `a ${jwk.kty} key is not a GNAP client key this library loads`);
-  return createHash('sha256').update(canonical).digest('base64url');
+/** RFC 7638 thumbprint, SHA-256, base64url. AKP keys (RFC 9964): alg, kty, pub. */
+export function jwkThumbprint(jwk: { kty: string; crv?: string; x?: string; y?: string; n?: string; e?: string; alg?: string; pub?: string }): string {
+  if (!['EC', 'RSA', 'OKP', 'AKP'].includes(jwk.kty)) throw new GnapError('config', `a ${jwk.kty} key is not a GNAP client key this library loads`);
+  return thumbprintOf(jwk as never);
 }
 
-function algOf(jwk: { kty: string; crv?: string; alg?: string }): string {
-  if (typeof jwk.alg === 'string' && jwk.alg && jwk.alg !== 'none') return jwk.alg;
-  if (jwk.kty === 'EC') {
-    const alg = jwk.crv ? CURVE_ALG[jwk.crv] : undefined;
-    if (!alg) throw new GnapError('config', `the curve ${jwk.crv ?? '(none)'} has no signature algorithm`);
-    return alg;
-  }
-  if (jwk.kty === 'RSA') return 'RS256';
-  if (jwk.kty === 'OKP') return 'EdDSA';
-  throw new GnapError('config', `a ${jwk.kty} key is not a GNAP client key this library loads`);
-}
+/** The algorithms whose GNAP key proofs iya-sts refuses until rcbj/iya-sts#2709. */
+export const GNAP_PENDING_ALGS: readonly string[] = PQ_SIGNING_ALGS;
 
 /**
  * The public key object RFC 9635 section 7.1 puts in `client.key`, and that iya-sts stores as
@@ -89,34 +79,28 @@ export function publicKeyObject(key: ClientKey): Record<string, unknown> {
   if (key.jwk.y) jwk.y = key.jwk.y;
   if (key.jwk.n) jwk.n = key.jwk.n;
   if (key.jwk.e) jwk.e = key.jwk.e;
+  if (key.jwk.pub) jwk.pub = key.jwk.pub;
   jwk.alg = key.alg;
   jwk.kid = key.kid;
   return { proof: key.proof, jwk };
 }
 
-/** Signs `data`. ECDSA is raw R||S (ieee-p1363). EdDSA takes no digest name. RSA-PSS uses the digest length as salt. */
+/** Signs `data` with the key's algorithm: ECDSA raw R||S, RSA-PSS salt = digest length, PQ pure (empty context), composites as draft-ietf-jose-pq-composite-sigs. */
 export function signRaw(key: ClientKey, data: Buffer): Buffer {
-  if (key.alg === 'EdDSA' || key.alg === 'Ed25519') return sign(null, data, key.privateKey);
-  const hash = HASH_OF[key.alg];
-  if (!hash) throw new GnapError('config', `this library does not sign with ${key.alg}`);
-  if (key.alg.startsWith('ES')) return sign(hash, data, { key: key.privateKey, dsaEncoding: 'ieee-p1363' });
-  if (key.alg.startsWith('PS')) return sign(hash, data, { key: key.privateKey, padding: 6, saltLength: -1 });
-  return sign(hash, data, key.privateKey);
+  return key.signer.signBytes(data, key.alg);
 }
 
-function publicFrom(privateKey: KeyObject): PublicJwk {
-  const exported = createPublicKey(privateKey).export({ format: 'jwk' }) as {
-    kty: string; crv?: string; x?: string; y?: string; n?: string; e?: string; alg?: string;
-  };
-  const alg = algOf(exported);
-  const kid = jwkThumbprint(exported);
+function publicFrom(signer: JwsSigningKey): PublicJwk {
+  const exported = signer.publicJwk as { kty: string; crv?: string; x?: string; y?: string; n?: string; e?: string; pub?: string };
+  const kid = jwkThumbprint({ ...exported, alg: signer.alg });
   return {
-    kty: exported.kty, alg, kid,
+    kty: exported.kty, alg: signer.alg, kid,
     ...(exported.crv ? { crv: exported.crv } : {}),
     ...(exported.x ? { x: exported.x } : {}),
     ...(exported.y ? { y: exported.y } : {}),
     ...(exported.n ? { n: exported.n } : {}),
     ...(exported.e ? { e: exported.e } : {}),
+    ...(exported.pub ? { pub: exported.pub } : {}),
   };
 }
 
@@ -146,14 +130,15 @@ export function certificateBlocks(pem: string): string[] {
  * certificate is that key's. `proof` defaults to mutual TLS when a certificate is present.
  * A file with several certificates is a chain: the key is the first, and the handshake sends all of them.
  */
-export function loadClientKey(privateKeyPem: string, certificatePem: string | undefined, proof: KeyProof | undefined): ClientKey {
-  let privateKey: KeyObject;
+export function loadClientKey(privateKeyPem: string, certificatePem: string | undefined, proof: KeyProof | undefined, alg?: string): ClientKey {
+  let signer: JwsSigningKey;
   try {
-    privateKey = createPrivateKey(privateKeyPem);
+    signer = JwsSigningKey.fromText(privateKeyPem, alg ? { alg } : {});
   } catch (err) {
-    throw new GnapError('config', `the private key could not be read: ${(err as Error).message}`, { cause: err });
+    throw new GnapError('config', `the private key could not be used: ${(err as Error).message}`, { cause: err });
   }
-  const jwk = publicFrom(privateKey);
+  const privateKey = signer.keyObject;
+  const jwk = publicFrom(signer);
   let certificate: X509Certificate | undefined;
   if (certificatePem) {
     try {
@@ -172,10 +157,11 @@ export function loadClientKey(privateKeyPem: string, certificatePem: string | un
     const leafPem = `${(blocks[0] ?? certificatePem!).trim()}\n`;
     const tlsChainPem = `${(blocks.length ? blocks : [certificatePem!]).map((block) => block.trim()).join('\n')}\n`;
     const thumbprint = createHash('sha256').update(certificate!.raw).digest('base64url');
+    if (jwk.kty === 'AKP' && jwk.alg.includes('-E')) throw new GnapError('config', 'mutual TLS cannot present a composite key');
     return {
-      proof: 'mtls', privateKey, jwk, certificatePem: leafPem, tlsChainPem,
+      proof: 'mtls', privateKey, signer, jwk, certificatePem: leafPem, tlsChainPem,
       thumbprint, alg: jwk.alg, kid: jwk.kid,
     };
   }
-  return { proof: chosen, privateKey, jwk, ...(certificatePem ? { certificatePem } : {}), thumbprint: jwk.kid, alg: jwk.alg, kid: jwk.kid };
+  return { proof: chosen, privateKey, signer, jwk, ...(certificatePem ? { certificatePem } : {}), thumbprint: jwk.kid, alg: jwk.alg, kid: jwk.kid };
 }

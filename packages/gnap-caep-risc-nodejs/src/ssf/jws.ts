@@ -279,3 +279,18 @@ export function verifyCompactJws(token: string, keys: readonly Jwk[]): VerifiedJ
   }
   throw fail('the token\'s signature does not verify against the published keys');
 }
+
+/**
+ * Verifies a raw signature over `data` with one public JWK and one algorithm, as {@link verifyCompactJws}
+ * does for a JWS signing input (ECDSA r || s, pure ML-DSA / SLH-DSA, composites). For checking this
+ * library's own HTTP message signatures in tests; the key must fit the algorithm.
+ */
+export function verifySignatureBytes(alg: string, jwk: Jwk, data: Buffer, sig: Buffer): boolean {
+  const spec = Object.hasOwn(ALGS, alg) ? ALGS[alg] : undefined;
+  if (!spec || !fits(jwk, alg, spec)) return false;
+  try {
+    return verifyWith(spec, jwk, data, sig);
+  } catch {
+    return false;
+  }
+}
