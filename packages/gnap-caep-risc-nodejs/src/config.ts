@@ -40,8 +40,17 @@ export interface GnapConfigFile {
   assertionFormats?: string[];
   /** `mtls`, `httpsig`, or `jwsd`. Default `mtls` when `certificate` is set, otherwise `httpsig`. */
   keyProof?: string;
-  /** PEM PKCS#8, `file:path`, `env:NAME`, or a path. Required. */
+  /**
+   * The client key: a PEM private key (PKCS#8, SEC1 or PKCS#1) or a private JWK as JSON (AKP with
+   * `priv` for ML-DSA, SLH-DSA and the composites), inline, `file:path`, `env:NAME`, or a path. Required.
+   */
   privateKey?: string;
+  /**
+   * The JWS algorithm the key proofs use. Default: the key's (RS256 for RSA, the curve's ECDSA
+   * algorithm, EdDSA, the AKP key's alg). For an RSA key it may be RS384, RS512, PS256, PS384 or PS512.
+   * iya-sts refuses post-quantum GNAP proofs until rcbj/iya-sts#2709.
+   */
+  keyAlg?: string;
   /** PEM certificate. Required for `mtls`. */
   certificate?: string;
   /** Where the authorization server redirects the browser, or pushes the finish. */
@@ -135,6 +144,7 @@ function secretValue(raw: string, baseDir: string, what: string): string {
 }
 
 function keyValue(raw: string, baseDir: string, what: string): string {
+  if (/^\s*\{/.test(raw)) return raw.trim();
   if (raw.startsWith('env:') || raw.startsWith('file:') || raw.includes('-----BEGIN')) return secretValue(raw, baseDir, what);
   return readPath(raw, baseDir, what);
 }
@@ -206,7 +216,8 @@ export function resolveConfig(raw: unknown, baseDir: string): ResolvedConfig {
   if (!doc.privateKey) throw new GnapError('config', 'privateKey is required');
   const privateKeyPem = keyValue(doc.privateKey, baseDir, 'the private key');
   const certificatePem = doc.certificate ? keyValue(doc.certificate, baseDir, 'the certificate') : undefined;
-  const key = loadClientKey(privateKeyPem, certificatePem, proofRaw as KeyProof | undefined);
+  if (doc.keyAlg !== undefined && (typeof doc.keyAlg !== 'string' || !doc.keyAlg.trim())) throw new GnapError('config', 'keyAlg must name a JWS algorithm');
+  const key = loadClientKey(privateKeyPem, certificatePem, proofRaw as KeyProof | undefined, doc.keyAlg?.trim());
   if (key.proof === 'mtls' && new URL(grantEndpoint).protocol !== 'https:') {
     throw new GnapError('config', 'mutual TLS needs an https grant endpoint');
   }
