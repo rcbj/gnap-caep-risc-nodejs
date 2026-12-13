@@ -10,13 +10,16 @@
 
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { GNAP_PENDING_ALGS, JwsSigningKey, SIGNING_ALGS, loadClientKey, publicKeyObject } from '../src/index.ts';
 import { signRequest } from '../src/httpsig.ts';
 import { detachedJws } from '../src/jwsd.ts';
 import { verifySignatureBytes, type Jwk } from '../src/ssf/jws.ts';
+
+/** A 1024-bit RSA key, committed as a fixture: the library must refuse it (and nothing here makes one). */
+const WEAK_RSA_PEM = readFileSync(new URL('./fixtures/weak-rsa-1024.pem', import.meta.url), 'utf8');
 
 const IYA_STS_ASYMMETRIC = [
   'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'ES256K', 'EdDSA',
@@ -102,7 +105,7 @@ describe('GNAP key proofs', () => {
   it('refuses an RSA key under 2048 bits, an X25519 or X448 key, a brainpool key, and an alg the key does not fit', () => {
     const pem = (type: string, options: object = {}) =>
       generateKeyPairSync(type as 'ec', options as never).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
-    assert.throws(() => loadClientKey(pem('rsa', { modulusLength: 1024 }), undefined, 'httpsig'), /2048/);
+    assert.throws(() => loadClientKey(WEAK_RSA_PEM, undefined, 'httpsig'), /2048/);
     assert.throws(() => loadClientKey(pem('x25519'), undefined, 'httpsig'), /key agreement/);
     assert.throws(() => loadClientKey(pem('x448'), undefined, 'httpsig'), /key agreement/);
     assert.throws(() => loadClientKey(pem('ec', { namedCurve: 'brainpoolP256r1' }), undefined, 'httpsig'), /brainpoolP256r1/);
