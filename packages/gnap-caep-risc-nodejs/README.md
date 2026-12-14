@@ -20,7 +20,7 @@ The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling 
 |---|---|
 | `grantEndpoint` | Required. `https://idp.example/gnap`. `http` only with `allowInsecure`. |
 | `application` | Required. The registered application's identifier. Not sent as `class_id`. Also accepted as an ID token audience. |
-| `privateKey` | Required. A PEM private key (PKCS#8, SEC1 or PKCS#1) or a private JWK as JSON (AKP for ML-DSA, SLH-DSA, composites), inline, `file:path`, `env:NAME`, or a path. See [Signed by the library](#signed-by-the-library). |
+| `privateKey` | Required. A PEM private key (PKCS#8, SEC1 or PKCS#1) or a private JWK as JSON (AKP for ML-DSA, SLH-DSA, composites), inline, `file:path`, `env:NAME`, or a path. See [Signed by the library](../../docs/algorithms.md#signed-by-the-library). |
 | `keyAlg` | The key proof algorithm. Default: the key's. For an RSA key: `RS256` (default), `RS384`, `RS512`, `PS256`, `PS384`, `PS512`. Post-quantum algorithms are pending rcbj/iya-sts#2709. |
 | `transmitterIssuer` | gnap-caep-js's name for the Shared Signals issuer. `ssf.transmitter` wins when both are set. Ignored when `signals` is false. |
 | `idTokenIssuer` | Issuer of subject ID tokens. Defaults to the grant endpoint's origin. |
