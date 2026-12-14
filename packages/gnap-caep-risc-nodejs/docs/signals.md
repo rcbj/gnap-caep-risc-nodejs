@@ -53,6 +53,6 @@ The default index is this process's memory. Several processes need one shared `S
 
 ## What is checked before an event counts
 
-The transmitter's configuration is read from `/.well-known/ssf-configuration`, inserted into the issuer path and then appended if that misses. Poll delivery has to be offered. Each SET is verified against the transmitter's JWKS before it is acted on: signature, `iss`, `aud` (the stream's audience), and `typ` when it is present. The algorithms are in [Signature algorithms](../README.md#signature-algorithms). HMAC and `none` are refused. A SET that fails verification is acknowledged with `setErrs` and `invalid_key`, not handled twice. A SET that was handled is acknowledged on the next poll, including when the application's own handler throws.
+The transmitter's configuration is read from `/.well-known/ssf-configuration`, inserted into the issuer path and then appended if that misses. Poll delivery has to be offered. Each SET is verified against the transmitter's JWKS before it is acted on: signature, `iss`, `aud` (the stream's audience), and `typ` when it is present. The algorithms are in [Signature algorithms](../../../docs/algorithms.md#signature-algorithms). HMAC and `none` are refused. A SET that fails verification is acknowledged with `setErrs` and `invalid_key`, not handled twice. A SET that was handled is acknowledged on the next poll, including when the application's own handler throws.
 
 `pollIntervalMs` is how long to wait when the poll was not told that more is waiting. The demo uses 3000. The default is 5000.
