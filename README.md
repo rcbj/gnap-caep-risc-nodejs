@@ -14,6 +14,11 @@ It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/). How t
 | [`demo`](demo) | A traditional server-rendered web application, run in one container. |
 | [`scripts/configure-iya-sts.ts`](scripts/configure-iya-sts.ts) | Registers the GNAP client on a running iya-sts and creates a test user. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Credentials
 
 Every credential the library, its demo and its embedded PEP hold, who makes each one, and what it proves. No value of any of them is in this repository, in the demo image, or in a log line. The demo keeps its key material in `demo/generated/`, which `.gitignore` and `.dockerignore` keep out (only the public `tlsCa` chain enters the image).
