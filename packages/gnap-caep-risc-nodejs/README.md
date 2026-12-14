@@ -20,7 +20,8 @@ The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling 
 |---|---|
 | `grantEndpoint` | Required. `https://idp.example/gnap`. `http` only with `allowInsecure`. |
 | `application` | Required. The registered application's identifier. Not sent as `class_id`. Also accepted as an ID token audience. |
-| `privateKey` | Required. PEM PKCS#8, `file:path`, `env:NAME`, or a path. |
+| `privateKey` | Required. A PEM private key (PKCS#8, SEC1 or PKCS#1) or a private JWK as JSON (AKP for ML-DSA, SLH-DSA, composites), inline, `file:path`, `env:NAME`, or a path. See [Signed by the library](../../docs/algorithms.md#signed-by-the-library). |
+| `keyAlg` | The key proof algorithm. Default: the key's. For an RSA key: `RS256` (default), `RS384`, `RS512`, `PS256`, `PS384`, `PS512`. Post-quantum algorithms are pending rcbj/iya-sts#2709. |
 | `transmitterIssuer` | gnap-caep-js's name for the Shared Signals issuer. `ssf.transmitter` wins when both are set. Ignored when `signals` is false. |
 | `idTokenIssuer` | Issuer of subject ID tokens. Defaults to the grant endpoint's origin. |
 | `classId` | Optional. Sent as `client.class_id` only when set. The demo does not set it. |
@@ -78,6 +79,10 @@ An `id_token` assertion is verified against the issuer's JWKS: `iss` equals `idT
 With `signals` left on, `SignalsReceiver` polls one stream. `signals: false` does not start it and does not contact a transmitter. `SignalsReceiver` stays exported for a caller that builds one itself. `headers` receives `{ method, url, body }` so the proof covers the body. `track` / `untrack` maintain the session index. `on(type, handler)` and `on('*')` see each verified event. `endOn` defaults to session-revoked, account-disabled, account-purged, credential-compromise, and sessions-revoked. `verify(state)` asks for a verification event.
 
 `EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`, `DEFAULT_EVENTS_REQUESTED`, and `DEFAULT_ENDING_EVENTS` are the event URIs. `MemorySessionIndex` is the default index. `trackedFromPerson` builds a row from a GNAP subject.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../../docs/algorithms.md).
 
 ## Several users at once
 

@@ -32,7 +32,7 @@ npm run build
 npm start
 ```
 
-`npm start` is `node demo/server.ts`. Node 22.18 or later runs that TypeScript as it is. The library has to be built first, because the demo imports the package and the package's entry is `dist/`.
+`npm start` is `node demo/server.ts`. Node.js 24.22.1 or later runs that TypeScript as it is. The library has to be built first, because the demo imports the package and the package's entry is `dist/`.
 
 The home page loads the key and does not discover. If the key files are missing it says so and does not offer the button. `/login` is what contacts the authorization server. If that fails, the page shows the error and the process keeps running.
 

@@ -3,12 +3,13 @@
 // vector is checked below; the stub's finish hash is hashed with node:crypto.
 
 import assert from 'node:assert/strict';
-import { createHash, createPublicKey, generateKeyPairSync, sign, verify, X509Certificate, type KeyObject } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, X509Certificate } from 'node:crypto';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import type { IncomingMessage } from 'node:http';
 import { after, before, describe, it } from 'node:test';
-import { GnapClient, GnapError, createSelfSignedKeyPair, interactionHash, loadClientKey, publicKeyObject, type KeyProof } from '../src/index.ts';
+import { GnapClient, GnapError, JwsSigningKey, SIGNING_ALGS, createSelfSignedKeyPair, interactionHash, loadClientKey, publicKeyObject, type KeyProof } from '../src/index.ts';
+import { verifySignatureBytes, type Jwk } from '../src/ssf/jws.ts';
 
 const idKeys = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const idJwk = { ...idKeys.publicKey.export({ format: 'jwk' }), kid: 'id1', alg: 'RS256', use: 'sig' };
@@ -57,7 +58,8 @@ describe('the GNAP client', { concurrency: 1 }, () => {
   const clientKey = createSelfSignedKeyPair({ commonName: 'gnap-client' });
   let base = '';
   let seen: Seen[] = [];
-  let publicKey: KeyObject | undefined;
+  /** The client's JWK from its first grant request: the stub verifies with the library's own verifier, every algorithm. */
+  let clientJwk: Jwk | undefined;
   let kid = '';
   const behavior: Behavior = { foreign: false, bearer: false, tooFast: false, aud: 'instance-1', sub: 'user-1', omitToken: false };
   let tooFastSent = false;
@@ -90,7 +92,7 @@ describe('the GNAP client', { concurrency: 1 }, () => {
     lines.push(`"@signature-params": ${serialised}`);
     const sig = /^sig1=:([A-Za-z0-9+/=]*):$/.exec(String(req.headers.signature ?? ''));
     assert.ok(sig, 'signature');
-    const ok = verify('sha256', Buffer.from(lines.join('\n'), 'utf8'), { key: publicKey!, dsaEncoding: 'ieee-p1363' }, Buffer.from(sig[1]!, 'base64'));
+    const ok = verifySignatureBytes(clientJwk!.alg!, clientJwk!, Buffer.from(lines.join('\n'), 'utf8'), Buffer.from(sig[1]!, 'base64'));
     assert.equal(ok, true, 'the HTTP message signature does not verify');
     if (raw.length) {
       const digest = `sha-256=:${createHash('sha256').update(raw).digest('base64')}:`;
@@ -103,7 +105,7 @@ describe('the GNAP client', { concurrency: 1 }, () => {
     assert.equal(parts.length, 3);
     const header = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString()) as Record<string, unknown>;
     assert.equal(header.typ, 'gnap-binding-jwsd');
-    assert.equal(header.alg, 'ES256');
+    assert.equal(header.alg, clientJwk!.alg);
     assert.equal(header.kid, kid);
     assert.equal(header.htm, String(req.method).toUpperCase());
     assert.equal(header.uri, target);
@@ -113,7 +115,7 @@ describe('the GNAP client', { concurrency: 1 }, () => {
     } else assert.equal(header.ath, undefined);
     const payload = raw.length ? createHash('sha256').update(raw).digest('base64url') : '';
     assert.equal(parts[1], payload);
-    const ok = verify('sha256', Buffer.from(`${parts[0]}.${parts[1]}`, 'ascii'), { key: publicKey!, dsaEncoding: 'ieee-p1363' }, Buffer.from(parts[2]!, 'base64url'));
+    const ok = verifySignatureBytes(clientJwk!.alg!, clientJwk!, Buffer.from(`${parts[0]}.${parts[1]}`, 'ascii'), Buffer.from(parts[2]!, 'base64url'));
     assert.equal(ok, true, 'the detached JWS does not verify');
   }
 
@@ -121,7 +123,7 @@ describe('the GNAP client', { concurrency: 1 }, () => {
     const doc = JSON.parse(body) as { client?: { key?: { jwk?: { kid?: string }; cert?: string } } | string };
     const key = doc.client && typeof doc.client === 'object' ? doc.client.key : undefined;
     if (key?.jwk) {
-      publicKey = createPublicKey({ key: key.jwk, format: 'jwk' });
+      clientJwk = key.jwk as Jwk;
       kid = key.jwk.kid ?? '';
     }
   }
@@ -361,6 +363,23 @@ describe('the GNAP client', { concurrency: 1 }, () => {
     await assert.rejects(() => refused.requestGrant());
     assert.equal(seen.length, 0);
   });
+
+  for (const alg of SIGNING_ALGS) {
+    it(`proves a ${alg} key with an HTTP signature and with detached JWS${/^(ML|SLH)/.test(alg) ? ' (iya-sts refuses this until rcbj/iya-sts#2709)' : ''}`, async () => {
+      behavior.tooFast = false;
+      const { privateJwk } = JwsSigningKey.generate(alg);
+      for (const proof of ['httpsig', 'jwsd'] as const) {
+        seen = [];
+        const gnap = client(proof, { privateKey: JSON.stringify(privateJwk), certificate: undefined, ...(/^(RS|PS)/.test(alg) ? { keyAlg: alg } : {}) });
+        const first = await started(gnap);
+        assert.equal(first.request.client.key?.proof, proof);
+        assert.equal((first.request.client.key as { jwk?: { alg?: string } }).jwk?.alg, alg);
+        const hash = finishHash(first.request.interact.finish.nonce, `ref-${alg}`, `${base}/gnap`);
+        const done = await gnap.finishRedirect({ hash, interact_ref: `ref-${alg}` }, { allowedIds: [first.result.pending.id] });
+        assert.equal(done.grant.accessToken, 'access-1');
+      }
+    });
+  }
 
   it('refuses a bearer downgrade, a bad audience, and a subject that does not match', async () => {
     behavior.bearer = true;

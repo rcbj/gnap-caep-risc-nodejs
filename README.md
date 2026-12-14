@@ -53,7 +53,7 @@ The running demo needs neither.
 
 - **`tlsCa`** (demo: `generated/idp-ca.pem`) is the iya-sts listener CA trust chain, public material. The install script writes it on every run and the demo image carries it. The library and, unless `pep.tlsCa` names another, the embedded PEP verify iya-sts with it. The host name is always checked.
 - **What iya-sts verifies:** the client instance key's proof against `gnapKey` (and, under PKI, the certificate's chain and its binding to the application); the PEP's assertion and proofs against the key `issue-pep-credential` registered.
-- **What the library verifies:** the ID token against `idTokenIssuer`'s JWKS, and each Security Event Token against the transmitter's JWKS.
+- **What the library verifies:** the ID token against `idTokenIssuer`'s JWKS, and each Security Event Token against the transmitter's JWKS, with node:crypto: every algorithm in [Signature algorithms](docs/algorithms.md#signature-algorithms).
 
 ### Development and product iya-sts
 
@@ -64,6 +64,10 @@ The running demo needs neither.
   - **`httpsig` and `jwsd`** register a public JWK. `gnap.mtlsTrust` does not apply to them.
 - **The listener CA** of a development iya-sts is new when that process restarts. Run the install script again and rebuild the demo image, or leave `TLS_CA_REFRESH` on. In product the chain is stable.
 - **The PEP key** is certified by `issue-pep-credential` in both modes.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## License
 
