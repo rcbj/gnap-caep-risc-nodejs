@@ -28,12 +28,15 @@ export class GnapError extends Error {
   context?: unknown;
   /** A replacement `continue` from the error body. */
   readonly continuation?: ErrorContinuation;
+  /** The HTTP status that caused it, when a server answered one (401 from a transmitter, for example). */
+  readonly status?: number;
 
   constructor(code: GnapErrorCode, message: string, options: {
     cause?: unknown;
     gnapError?: string;
     context?: unknown;
     continuation?: ErrorContinuation;
+    status?: number;
   } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'GnapError';
@@ -41,5 +44,6 @@ export class GnapError extends Error {
     if (options.gnapError) this.gnapError = options.gnapError;
     if (options.context !== undefined) this.context = options.context;
     if (options.continuation) this.continuation = options.continuation;
+    if (options.status !== undefined) this.status = options.status;
   }
 }

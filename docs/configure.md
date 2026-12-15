@@ -16,6 +16,14 @@ The token is minted the way iya-sts's own tools mint one: the seeded client `sts
 
 Those management calls do not verify TLS (`rejectUnauthorized` false). The demo does not do that.
 
+## Transaction identifiers
+
+In product mode iya-sts's `transactions.enforce` is `on`: an operation the management API marks (its row in the `GET /admin-api` index has `transaction: {"type":"api"}`) is refused with 400 `transaction_required` unless the call carries an `Iya-Transaction-ID`. This script calls two such operations, `roles/add-member` and, when `GNAP_DEMO_USER_PASSWORD` replaces an existing user's password, `users/set-password`.
+
+The script reads the index once. Before each marked call it creates an identifier with `POST /admin-api/transactions` (`{"operation":"<operationId>","type":"api"}`), using the same access token that makes the call, since the identifier is bound to that token, and sends it as `Iya-Transaction-ID`. Each identifier is used once. Neither the identifier nor its status handle is printed.
+
+If the index cannot be read, or iya-sts refuses to create an identifier (an iya-sts without rcbj/iya-sts#2761 answers 403 `transaction_forbidden`), the call goes without the header. Under `warn` or `off` it runs. If it is then refused with `transaction_required`, the script stops and says what to do: run an iya-sts that includes rcbj/iya-sts#2761, or set the realm's `transactions.enforce` to `warn` (`POST /admin-api/config/set {"key":"transactions.enforce","value":"warn"}`).
+
 ## TLS
 
 `tlsCa` in the configuration is the CA trust chain for the STS listener certificate. The demo's file names `demo/generated/idp-ca.pem`. Every run rewrites that file from `GET /tls/server-certificate`: the listener certificate, the intermediates, and the root. That is the bundle iya-sts tells a client to trust. The first fetch does not verify TLS, because there is nothing to verify it against until the file exists. If that document is not served, the script saves the chain the handshake presented instead. The demo image build copies that file in (`COPY demo demo`; `.dockerignore` admits only it from `demo/generated`), so rebuild the image after running the script against a different iya-sts.

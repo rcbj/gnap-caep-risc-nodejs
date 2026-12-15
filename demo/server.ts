@@ -1,7 +1,7 @@
 // The demo: a traditional server-rendered web application that signs people in with GNAP through
 // gnap-caep-risc-nodejs. node:http and nothing else; Node runs this TypeScript file as it is.
 //
-// SEVERAL PEOPLE IN ONE BROWSER. The browser holds one cookie, `aset`, naming an ACCOUNT SET: the people
+// SEVERAL PEOPLE IN ONE BROWSER. The browser holds one cookie, `gnap_caep_risc_nodejs_sid`, naming an ACCOUNT SET: the people
 // signed in to it, each a session of their own (their own grant, events and live channel). Which one a
 // tab shows is in its URL, `/u/<account>/`, an id stable for as long as that person stays signed in.
 //
@@ -40,11 +40,11 @@
 // lists every signed-in user sees (deliberately shared; capped).
 //
 // ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
-// browser away, so an `aset` cookie planted earlier no longer reaches the set the person signs in to,
+// browser away, so an `gnap_caep_risc_nodejs_sid` cookie planted earlier no longer reaches the set the person signs in to,
 // and records that id in the sealed pending cookie. A callback merges into the browser's set only when
-// the `aset` it carries is live and is the one its pending cookie recorded; it never renames the set,
+// the `gnap_caep_risc_nodejs_sid` it carries is live and is the one its pending cookie recorded; it never renames the set,
 // so two tabs of one browser finishing at once both land in it. It clears only the pending grant it
-// used. A callback that finds a live `aset` other than the one it started from is refused rather than
+// used. A callback that finds a live `gnap_caep_risc_nodejs_sid` other than the one it started from is refused rather than
 // merged into it or replacing it. No set id ever leads to another one.
 //
 // A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
@@ -55,15 +55,15 @@
 // that browser's sealed cookie carries, so it can never place or drop a sign-in in another browser.
 //
 // DIRECT GRANTS. When the authorization server grants a person with no interaction, /login holds the
-// grant under a pending id of its own, puts that id in `gpending` like any other, and sends the browser
+// grant under a pending id of its own, puts that id in `gnap_caep_risc_nodejs_pending` like any other, and sends the browser
 // to /callback?held=<id>. The callback places it by the same rules as a redirect finish, so two direct
-// grants finishing at once in a browser with no set keep one person: the browser holds one `gpending`,
+// grants finishing at once in a browser with no set keep one person: the browser holds one `gnap_caep_risc_nodejs_pending`,
 // the other callback is refused, and its grant is never placed or tracked.
 //
-// Two cookies. `gpending` names the outstanding grants (their ids only; the continuation stays in this
+// Two cookies. `gnap_caep_risc_nodejs_pending` names the outstanding grants (their ids only; the continuation stays in this
 // process) and the account set they were started from, HMAC-signed, SameSite=Lax, path /: /login reads
 // it to keep earlier tabs' grants outstanding. It is not Secure on an http finish URI, including
-// localhost. `aset` is the account set. Tokens never reach the browser.
+// localhost. `gnap_caep_risc_nodejs_sid` is the account set. Tokens never reach the browser.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -275,6 +275,13 @@ function startReceiver(): void {
     headers: async (request) => gnap.authorizationHeaders(await streamGrant(gnap), request),
     description: `gnap-caep-risc-nodejs demo (${gnap.config.application})`,
     ...(SSF.pollIntervalMs ? { pollIntervalMs: SSF.pollIntervalMs } : {}),
+    // The transmitter refused the stream grant's token (revoked, expired, or the grant finalized).
+    // Drop it; the next call's headers() requests a new client-only grant.
+    onUnauthorized: (err: GnapError) => {
+      if (!ssfGrant) return;
+      ssfGrant = undefined;
+      console.warn(`ssf: the transmitter refused the stream's grant (${err.message.slice(0, 200)}); a new one is requested for the next poll`);
+    },
     onEndSessions: (ids: string[], event: SignalEvent) => {
       for (const sid of ids) {
         endSession(sid);
@@ -350,6 +357,13 @@ function unseal<T>(token: string | undefined): T | undefined {
   }
 }
 
+// Browsers do not separate cookies by port, so two demos on one host must not share a cookie name:
+// each is named after this repository.
+/** The account set's cookie. */
+export const SESSION_COOKIE = 'gnap_caep_risc_nodejs_sid';
+/** The outstanding grants' cookie. */
+export const PENDING_COOKIE = 'gnap_caep_risc_nodejs_pending';
+
 function cookies(req: IncomingMessage): Record<string, string> {
   const out: Record<string, string> = {};
   for (const part of (req.headers.cookie ?? '').split(';')) {
@@ -368,7 +382,7 @@ function cookie(name: string, value: string, opts: { path?: string; maxAge?: num
 }
 
 function accountsOf(req: IncomingMessage): Array<{ sid: string; session: Session }> {
-  return accountsOfSet(cookies(req).aset);
+  return accountsOfSet(cookies(req)[SESSION_COOKIE]);
 }
 
 function accountsOfSet(setId: string | undefined): Array<{ sid: string; session: Session }> {
@@ -692,7 +706,7 @@ async function placeSession(into: string, person: Person, grant: Grant): Promise
   await watch(sid, shown, until);
   console.log(`signed in ${who(shown)} (${shown.sub}); ${order.length} account(s) in this browser`);
   const longest = Math.max(...(accountSets.get(into) ?? [sid]).map((x) => sessions.get(x)?.expires ?? 0));
-  return { account, setId: into, setCookie: cookie('aset', into, { maxAge: Math.floor((longest - Date.now()) / 1000) }) };
+  return { account, setId: into, setCookie: cookie(SESSION_COOKIE, into, { maxAge: Math.floor((longest - Date.now()) / 1000) }) };
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -886,19 +900,19 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         ...(person?.sub ? { expectedSub: person.sub } : {}),
         ...(person?.sub && person.iss ? { user: { sub_ids: [{ format: 'iss_sub', iss: person.iss, sub: person.sub }] } } : {}),
       });
-      const setNow = cookies(req).aset;
+      const setNow = cookies(req)[SESSION_COOKIE];
       // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
       const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
       // A grant issued with no interaction is held, not placed, until the browser comes back to the
       // callback with the pending cookie that names it (see DIRECT GRANTS above).
       const id = 'grant' in started ? holdGrant(started.grant) : started.pending.id;
-      const earlier = unseal<PendingCookie>(cookies(req).gpending);
+      const earlier = unseal<PendingCookie>(cookies(req)[PENDING_COOKIE]);
       const ids = [id, ...(earlier?.ids ?? [])].slice(0, 3);
-      const pending = cookie('gpending', sealed({ ids, ...(set ? { set } : {}) }), { maxAge: 600 });
+      const pending = cookie(PENDING_COOKIE, sealed({ ids, ...(set ? { set } : {}) }), { maxAge: 600 });
       const setCookies = [pending];
       if (set) {
         const longest = Math.max(...(accountSets.get(set) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
-        setCookies.push(cookie('aset', set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
+        setCookies.push(cookie(SESSION_COOKIE, set, { maxAge: Math.max(0, Math.floor((longest - Date.now()) / 1000)) }));
       }
       const location = 'grant' in started ? `/callback?held=${encodeURIComponent(id)}` : started.redirectUrl;
       res.writeHead('grant' in started ? 303 : 302, { location, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
@@ -913,8 +927,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   if (url.pathname === '/callback' && method === 'GET') {
     const gnap = client();
-    const pending = unseal<PendingCookie>(cookies(req).gpending);
-    const clearPending = cookie('gpending', '', { maxAge: 0 });
+    const pending = unseal<PendingCookie>(cookies(req)[PENDING_COOKIE]);
+    const clearPending = cookie(PENDING_COOKIE, '', { maxAge: 0 });
     try {
       const held = url.searchParams.get('held');
       const done = held !== null
@@ -927,9 +941,9 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       // Only the grant this callback used leaves the cookie: another tab's sign-in can still finish.
       const left = ids.filter((id) => id !== done.pendingId);
       const pendingWith = (set: string | undefined) => left.length
-        ? cookie('gpending', sealed({ ids: left, ...(set ? { set } : {}) }), { maxAge: 600 })
+        ? cookie(PENDING_COOKIE, sealed({ ids: left, ...(set ? { set } : {}) }), { maxAge: 600 })
         : clearPending;
-      const setNow = cookies(req).aset;
+      const setNow = cookies(req)[SESSION_COOKIE];
       // The browser's set, only when its cookie is the set this sign-in started from (or a callback of
       // this browser created since): a set id planted in between is not merged into.
       const live = pending?.set && setNow === pending.set && accountSets.has(pending.set) ? pending.set : undefined;
@@ -1028,7 +1042,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       await receiver?.untrack(sid);
       tell(sid, 'signed-out', {});
     }
-    res.writeHead(303, { location: '/', 'set-cookie': cookie('aset', '', { maxAge: 0 }), 'cache-control': 'no-store' });
+    res.writeHead(303, { location: '/', 'set-cookie': cookie(SESSION_COOKIE, '', { maxAge: 0 }), 'cache-control': 'no-store' });
     res.end();
     return;
   }

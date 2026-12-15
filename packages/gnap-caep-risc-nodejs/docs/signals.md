@@ -27,6 +27,17 @@ const receiver = new SignalsReceiver({
 
 `headers` is given `{ method, url, body }`. `body` is the exact JSON that will be sent, so an HTTP message signature or a detached JWS can cover its Content-Digest. Mutual TLS adds no signature header; the certificate is on `tls`. Pass the same `tls` the grant client uses.
 
+**When the token stops working.** A token can be revoked, expire, or lose its grant at the authorization server, and the transmitter then answers 401 to every call. `onUnauthorized` is called with a `GnapError` whose `status` is 401 each time that happens. Drop the cached grant there, so the next call's `headers` presents a new one; the failed poll is retried after `pollIntervalMs` rather than after the back-off. Without the callback a 401 is only logged, and the receiver keeps presenting the same token.
+
+```ts
+let streamGrant: Grant | undefined; // the application's own client-only grant, requested on demand
+const receiver = new SignalsReceiver({
+  // ...
+  headers: async (request) => gnap.authorizationHeaders(streamGrant ??= await requestStreamGrant(), request),
+  onUnauthorized: () => { streamGrant = undefined; },
+});
+```
+
 Start the receiver after a grant exists. Starting it when the process loads makes the home page depend on the transmitter, and a health check would poll an authorization server that may not be there.
 
 ## What it asks for
