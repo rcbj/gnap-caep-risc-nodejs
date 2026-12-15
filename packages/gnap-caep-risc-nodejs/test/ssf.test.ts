@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { EVENT, SignalsReceiver, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
+import { EVENT, GnapError, SignalsReceiver, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -183,6 +183,56 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
     await receiver.pollOnce();
     assert.equal(stub.errs[bad] && (stub.errs[bad] as { err: string }).err, 'invalid_key');
     await receiver.verify('abc');
+    receiver.stop();
+  });
+
+  it('reports a 401 to the application, which requests a new grant, and the next poll succeeds', async () => {
+    // The application's cached grant, as the demo keeps it: dropped on a 401, requested again on demand.
+    let cached: string | undefined = 'app-token';
+    let requested = 0;
+    const refusals: GnapError[] = [];
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => {
+        if (!cached) {
+          requested += 1;
+          cached = 'app-token';
+        }
+        return { authorization: `GNAP ${cached}` };
+      },
+      onUnauthorized: (err) => {
+        refusals.push(err);
+        cached = undefined;
+      },
+      onEndSessions: (ids) => { ended.push(ids); },
+      pollIntervalMs: 60_000,
+      log: { info() {}, warn() {}, error() {} },
+    });
+    // No Add Subject calls, so the poll is the only call that presents the revoked token.
+    receiver.setAddSubjects(false);
+    await receiver.start();
+    receiver.stop();
+    await receiver.track(session('L-c1', 'carol', 'IDP-C1'));
+    // The poll start() began is joined, so the next one is this test's own.
+    await receiver.pollOnce();
+    // The grant's token is revoked at the authorization server: the transmitter answers 401.
+    cached = 'revoked-token';
+    await assert.rejects(receiver.pollOnce(), (err: unknown) => err instanceof GnapError && err.status === 401);
+    assert.equal(refusals.length, 1);
+    assert.equal(refusals[0]?.status, 401);
+    assert.equal(refusals[0]?.code, 'ssf');
+    assert.equal(requested, 0, 'nothing is requested until the next call');
+    deliver(stub, EVENT.sessionRevoked, {
+      format: 'complex',
+      user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:carol' },
+      session: { format: 'opaque', id: 'IDP-C1' },
+    });
+    await receiver.pollOnce();
+    assert.equal(requested, 1, 'one new grant');
+    assert.equal(stub.authorization, 'GNAP app-token');
+    assert.deepEqual(ended, [['L-c1']]);
+    assert.equal(refusals.length, 1);
     receiver.stop();
   });
 });

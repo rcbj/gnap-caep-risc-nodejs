@@ -77,6 +77,14 @@ export interface SignalsReceiverOptions {
   maxEvents?: number;
   /** Where the receiver logs. Default console. */
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
+  /**
+   * Called when the transmitter answers 401 to any call (a poll, or a stream call), with a
+   * {@link GnapError} whose `status` is 401. The access token `headers` presents is no longer
+   * accepted: revoked, expired, or its grant finalized. Drop it here, so the next call's `headers`
+   * presents a new one. The failed poll is retried after `pollIntervalMs`, not after the back-off.
+   * Without this callback a 401 is only logged, and every poll fails the same way.
+   */
+  onUnauthorized?: (err: GnapError) => void | Promise<void>;
 }
 
 interface Configuration {
@@ -221,7 +229,20 @@ export class SignalsReceiver {
         json = answer.body;
       }
     }
+    if (answer.status === 401) await this.#unauthorized(method, url, json);
     return { status: answer.status, json };
+  }
+
+  /** Tells the application that the transmitter refused the access token (see `onUnauthorized`). */
+  async #unauthorized(method: string, url: string, json: unknown): Promise<void> {
+    const handler = this.#options.onUnauthorized;
+    if (!handler) return;
+    const err = new GnapError('ssf', `${method} ${url} answered 401: ${clip(json)}`, { status: 401 });
+    try {
+      await handler(err);
+    } catch (thrown) {
+      this.#options.log.error(`ssf: onUnauthorized threw: ${(thrown as Error).message}`);
+    }
   }
 
   async #discover(): Promise<Configuration> {
@@ -262,7 +283,7 @@ export class SignalsReceiver {
       const mine = all.find((stream) => stream?.delivery?.method === POLL_METHOD && stream.stream_id);
       if (mine) return this.#withRequestedEvents(mine, endpoint);
     } else if (listed.status !== 404) {
-      throw new GnapError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${JSON.stringify(listed.json).slice(0, 300)}`);
+      throw new GnapError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${JSON.stringify(listed.json).slice(0, 300)}`, { status: listed.status });
     }
     const created = await this.#call('POST', endpoint, {
       delivery: { method: POLL_METHOD },
@@ -271,7 +292,7 @@ export class SignalsReceiver {
     });
     const stream = created.json as StreamConfig;
     if ((created.status !== 200 && created.status !== 201) || !stream?.stream_id) {
-      throw new GnapError('ssf', `creating a stream at ${endpoint} answered ${created.status}: ${JSON.stringify(created.json).slice(0, 300)}`);
+      throw new GnapError('ssf', `creating a stream at ${endpoint} answered ${created.status}: ${JSON.stringify(created.json).slice(0, 300)}`, { status: created.status });
     }
     return stream;
   }
@@ -346,7 +367,9 @@ export class SignalsReceiver {
       if (more) delay = 0;
     } catch (err) {
       this.#options.log.warn(`ssf: poll failed: ${(err as Error).message}`);
-      delay = Math.min(this.#options.pollIntervalMs * 4, 60_000);
+      // A 401 the application was told about is retried at the usual pace, with the token it replaced.
+      const renewed = err instanceof GnapError && err.status === 401 && !!this.#options.onUnauthorized;
+      delay = renewed ? this.#options.pollIntervalMs : Math.min(this.#options.pollIntervalMs * 4, 60_000);
     }
     if (this.#running && generation === this.#generation) {
       if (this.#timer) clearTimeout(this.#timer);
@@ -391,7 +414,7 @@ export class SignalsReceiver {
     if (answer.status !== 200) {
       this.#ack.unshift(...ack);
       Object.assign(this.#errs, setErrs);
-      throw new GnapError('ssf', `the poll answered ${answer.status}: ${JSON.stringify(answer.json).slice(0, 300)}`);
+      throw new GnapError('ssf', `the poll answered ${answer.status}: ${JSON.stringify(answer.json).slice(0, 300)}`, { status: answer.status });
     }
     const body = (answer.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
