@@ -48,17 +48,26 @@ export const RISC_EVENTS: readonly string[] = Object.values(EVENT).filter((uri) 
 export const DEFAULT_EVENTS_REQUESTED: readonly string[] = [
   EVENT.sessionRevoked, EVENT.credentialChange, EVENT.assuranceLevelChange, EVENT.tokenClaimsChange,
   EVENT.accountDisabled, EVENT.accountEnabled, EVENT.accountPurged, EVENT.credentialCompromise,
-  EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired, EVENT.identifierChanged,
+  EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired,
 ];
 
 /**
- * The events that end the matching local sessions by default: the session itself was revoked; the
- * account behind it was disabled, deleted, compromised, or had every session revoked; its credential
- * or its identifier changed; or the claims its token carried changed (the next sign-in gets the new ones).
+ * The events that end the matching local sessions by default: the session itself was revoked, or the
+ * account behind it was disabled, deleted, compromised, or had every session revoked.
  */
 export const DEFAULT_ENDING_EVENTS: readonly string[] = [
-  EVENT.sessionRevoked, EVENT.credentialChange, EVENT.tokenClaimsChange,
-  EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked, EVENT.identifierChanged,
+  EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
+];
+
+/**
+ * The events that also end sessions when the application opts in: a credential or an identifier
+ * changed, or the claims the token carried changed. Not in the default, so a session continues
+ * through them unless `endOn` names them; `endOn: [...DEFAULT_ENDING_EVENTS, ...CREDENTIAL_ENDING_EVENTS]`
+ * is the wider set. identifier-changed is not in DEFAULT_EVENTS_REQUESTED: add it to `eventsRequested`
+ * as well to receive it.
+ */
+export const CREDENTIAL_ENDING_EVENTS: readonly string[] = [
+  EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged,
 ];
 
 /** Who and what an event's subject names, in the terms the session index is searched by. */

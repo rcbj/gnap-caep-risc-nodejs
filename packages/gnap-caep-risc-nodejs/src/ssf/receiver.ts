@@ -26,6 +26,15 @@ import type { CacheKeyProvider } from '../cache.ts';
 
 const POLL_METHOD = 'urn:ietf:rfc:8936';
 
+/**
+ * The `error` code of an error answer, for a message: never the body itself, which may carry SETs or
+ * anything else the transmitter put there. Only a short token of safe characters is shown.
+ */
+function errorCodeOf(json: unknown): string {
+  const code = json && typeof json === 'object' ? (json as { error?: unknown }).error : undefined;
+  return typeof code === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? `: ${code}` : '';
+}
+
 /** What the headers function is signing or otherwise authenticating. */
 export interface SignedRequest {
   method: string;
@@ -304,7 +313,7 @@ export class SignalsReceiver {
       const mine = all.find((stream) => stream?.delivery?.method === POLL_METHOD && stream.stream_id);
       if (mine) return this.#withRequestedEvents(mine, endpoint);
     } else if (listed.status !== 404) {
-      throw new GnapError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${JSON.stringify(listed.json).slice(0, 300)}`, { status: listed.status });
+      throw new GnapError('ssf', `listing the streams at ${endpoint} answered ${listed.status}${errorCodeOf(listed.json)}`, { status: listed.status });
     }
     const created = await this.#call('POST', endpoint, {
       delivery: { method: POLL_METHOD },
@@ -313,7 +322,7 @@ export class SignalsReceiver {
     });
     const stream = created.json as StreamConfig;
     if ((created.status !== 200 && created.status !== 201) || !stream?.stream_id) {
-      throw new GnapError('ssf', `creating a stream at ${endpoint} answered ${created.status}: ${JSON.stringify(created.json).slice(0, 300)}`, { status: created.status });
+      throw new GnapError('ssf', `creating a stream at ${endpoint} answered ${created.status}${errorCodeOf(created.json)}`, { status: created.status });
     }
     return stream;
   }
@@ -435,7 +444,7 @@ export class SignalsReceiver {
     if (answer.status !== 200) {
       this.#ack.unshift(...ack);
       Object.assign(this.#errs, setErrs);
-      throw new GnapError('ssf', `the poll answered ${answer.status}: ${JSON.stringify(answer.json).slice(0, 300)}`, { status: answer.status });
+      throw new GnapError('ssf', `the poll answered ${answer.status}${errorCodeOf(answer.json)}`, { status: answer.status });
     }
     const body = (answer.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
@@ -692,7 +701,7 @@ export class SignalsReceiver {
   }
 }
 
+/** What a log line or an error says about an answer's body: its `error` code, never the body. */
 function clip(body: unknown): string {
-  const text = typeof body === 'string' ? body : JSON.stringify(body ?? '');
-  return text.length > 300 ? text.slice(0, 300) : text;
+  return errorCodeOf(body).slice(2) || 'no error code';
 }

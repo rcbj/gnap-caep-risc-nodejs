@@ -41,5 +41,5 @@ export {
   DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME,
 } from './cache.ts';
 export type { CacheEnvelope, CacheKey, CacheKeyProvider, CacheLifetimes, TokenCacheOptions } from './cache.ts';
-export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
+export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, CREDENTIAL_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export type { SubjectRef } from './ssf/events.ts';

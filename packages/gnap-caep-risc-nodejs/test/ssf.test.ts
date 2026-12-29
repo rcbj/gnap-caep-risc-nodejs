@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { EVENT, GnapError, MemorySessionIndex, RandomCacheKeyProvider, SignalsReceiver, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
+import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, MemorySessionIndex, RandomCacheKeyProvider, SignalsReceiver, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -165,12 +165,12 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
       user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:alice' },
       session: { format: 'opaque', id: 'IDP-A1' },
     });
-    deliver(stub, EVENT.assuranceLevelChange, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' }, { namespace: 'NIST-AAL', current_level: 'nist-aal1' });
+    deliver(stub, EVENT.credentialChange, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' }, { credential_type: 'password' });
     await receiver.pollOnce();
     assert.deepEqual(ended, [['L-a1']]);
     assert.equal(seen.length, 2);
     assert.equal(seen[0]?.ended, true);
-    assert.equal(seen[1]?.type, EVENT.assuranceLevelChange);
+    assert.equal(seen[1]?.type, EVENT.credentialChange);
     assert.equal(seen[1]?.ended, false);
     const poll = signed.find((request) => request.url.includes('/ssf/poll/'));
     assert.equal(poll?.method, 'POST');
@@ -243,7 +243,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
   after(async () => { await stub.close(); });
   const quiet = { info() {}, warn() {}, error() {} };
 
-  function pair(index: MemorySessionIndex, forgotten: unknown[] = []) {
+  function pair(index: MemorySessionIndex, forgotten: unknown[] = [], endOn?: readonly string[]) {
     const ended: string[][] = [];
     // One key for both processes, as an application with a shared index configures it.
     const cacheKeyProvider = new RandomCacheKeyProvider();
@@ -254,6 +254,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
       sessionIndex: index,
       cacheKeyProvider,
       client: { forget: (subject) => { forgotten.push(subject); } },
+      ...(endOn ? { endOn } : {}),
       pollIntervalMs: 60_000,
       log: quiet,
     });
@@ -261,25 +262,30 @@ describe('the receiver ends exactly the sessions an event names, through a share
   }
 
   const alice = { format: 'iss_sub', iss: '', sub: 'urn:uuid:alice' };
-  const cases: Array<[string, string, (url: string) => object, string[]]> = [
+  const wider = [...DEFAULT_ENDING_EVENTS, ...CREDENTIAL_ENDING_EVENTS];
+  // [name, type, subject, sessions ended, endOn (absent: the default)]
+  const cases: Array<[string, string, (url: string) => object, string[], (readonly string[])?]> = [
     ['session-revoked naming a provider session', EVENT.sessionRevoked, (url) => ({
       format: 'complex', user: { ...alice, iss: url }, session: { format: 'opaque', id: 'IDP-A1' },
     }), ['L-a1']],
     ['session-revoked naming only the person', EVENT.sessionRevoked, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
-    ['credential-change', EVENT.credentialChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
-    ['token-claims-change', EVENT.tokenClaimsChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['credential-change, opted in', EVENT.credentialChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2'], wider],
+    ['token-claims-change, opted in', EVENT.tokenClaimsChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2'], wider],
     ['RISC sessions-revoked', EVENT.sessionsRevoked, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
     ['account-disabled', EVENT.accountDisabled, () => ({ format: 'email', email: 'ALICE@example.com' }), ['L-a1', 'L-a2']],
     ['account-purged', EVENT.accountPurged, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
     ['credential-compromise', EVENT.credentialCompromise, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
-    ['identifier-changed', EVENT.identifierChanged, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['identifier-changed, opted in', EVENT.identifierChanged, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2'], wider],
+    ['credential-change by default', EVENT.credentialChange, (url) => ({ ...alice, iss: url }), []],
+    ['token-claims-change by default', EVENT.tokenClaimsChange, (url) => ({ ...alice, iss: url }), []],
+    ['identifier-changed by default', EVENT.identifierChanged, (url) => ({ ...alice, iss: url }), []],
   ];
 
-  for (const [name, type, subject, expected] of cases) {
-    it(`${name} ends ${expected.join(' and ')}, and nothing else`, async () => {
+  for (const [name, type, subject, expected, endOn] of cases) {
+    it(`${name} ends ${expected.join(' and ') || 'nothing'}, and nothing else`, async () => {
       const index = new MemorySessionIndex();
       const forgotten: unknown[] = [];
-      const { tracking, polling, ended } = pair(index, forgotten);
+      const { tracking, polling, ended } = pair(index, forgotten, endOn);
       await tracking.track(session('L-a1', 'alice', 'IDP-A1'));
       await tracking.track(session('L-a2', 'alice', 'IDP-A2'));
       await tracking.track(session('L-b1', 'bob', 'IDP-B1'));
@@ -289,12 +295,36 @@ describe('the receiver ends exactly the sessions an event names, through a share
       await polling.pollOnce();
       polling.stop();
       tracking.stop();
-      assert.deepEqual(ended, [expected]);
+      assert.deepEqual(ended, expected.length ? [expected] : []);
       assert.deepEqual(index.byPerson('urn:uuid:bob'), [], 'bob is in the index under an HMAC slot, not his subject');
       assert.equal(index.size, 3 - expected.length, 'exactly the ended sessions left the shared index');
-      assert.equal(forgotten.length, 1, 'the client was told to forget the subject');
+      assert.equal(forgotten.length, expected.length ? 1 : 0, 'the client is told to forget the subject of an ending event only');
     });
   }
+
+  it('names no response body in an error, only the status and the error code', async () => {
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP wrong' }), onEndSessions: () => undefined, log: quiet,
+    });
+    const err = await receiver.start().then(() => undefined, (caught: unknown) => caught as GnapError);
+    receiver.stop();
+    assert.ok(err instanceof GnapError);
+    assert.equal(err.status, 401);
+    assert.match(err.message, /401: invalid_token$/);
+    assert.ok(!err.message.includes('{'), err.message);
+  });
+
+  it('keeps the ending and requested events of earlier releases by default', () => {
+    assert.deepEqual([...DEFAULT_ENDING_EVENTS], [
+      EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
+    ]);
+    assert.deepEqual([...DEFAULT_EVENTS_REQUESTED], [
+      EVENT.sessionRevoked, EVENT.credentialChange, EVENT.assuranceLevelChange, EVENT.tokenClaimsChange,
+      EVENT.accountDisabled, EVENT.accountEnabled, EVENT.accountPurged, EVENT.credentialCompromise,
+      EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired,
+    ]);
+    assert.deepEqual([...CREDENTIAL_ENDING_EVENTS], [EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged]);
+  });
 
   it('an event that does not end sessions leaves every one, and tells the client nothing', async () => {
     const index = new MemorySessionIndex();

@@ -47,15 +47,14 @@ The default set is the CAEP session and credential events and the RISC account e
 An event ends the matching local sessions when its type is in `endOn`. The default, `DEFAULT_ENDING_EVENTS`, is:
 
 - `session-revoked`
-- `credential-change`
-- `token-claims-change` (the person signs in again and gets the new claims)
 - `account-disabled`
 - `account-purged`
 - `credential-compromise`
 - `sessions-revoked` (RISC, deprecated in favour of CAEP's session-revoked, and still ended)
-- `identifier-changed`
 
-Anything else is delivered to `receiver.on(type, handler)` and to `on('*')`, and the session continues. To keep a session through a `credential-change`, pass an `endOn` without it.
+Anything else is delivered to `receiver.on(type, handler)` and to `on('*')`, and the session continues. A `credential-change` is recorded. It does not end the session.
+
+To also end sessions on `credential-change`, `token-claims-change` (the person signs in again and gets the new claims) and `identifier-changed`, opt in with `endOn: [...DEFAULT_ENDING_EVENTS, ...CREDENTIAL_ENDING_EVENTS]`. `identifier-changed` is not requested by default: add it to `eventsRequested` too.
 
 Pass `client: gnap` and an ending event also drops the rotations the client kept for that person, so an old grant of theirs is not handed a new token. How the index and the client's caches are sealed and keyed is [the token cache](token-cache.md).
 

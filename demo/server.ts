@@ -485,7 +485,7 @@ ${notice ? `<p class="notice">${esc(notice)}</p>` : ''}
 ${stream ? `<tr><th>Stream</th><td>${esc(stream.stream_id)}<br><small>poll delivery (RFC 8936) at ${esc(stream.delivery?.endpoint_url)}</small></td></tr>
 <tr><th>Authentication</th><td>${esc(proofPhrase(gnap))}</td></tr>
 <tr><th>Delivers</th><td>${delivered.map((t) => `<span class="badge ${familyOf(t).toLowerCase()}">${familyOf(t)}</span> ${esc(shortType(t))}`).join('<br>') || '(nothing yet)'}</td></tr>` : ''}
-<tr><th>Ends this session on</th><td>session-revoked, credential-change, token-claims-change, account-disabled, account-purged, credential-compromise, sessions-revoked, identifier-changed</td></tr>
+<tr><th>Ends this session on</th><td>session-revoked, account-disabled, account-purged, credential-compromise, sessions-revoked</td></tr>
 </table>
 ${stream ? `<form method="post" action="${base}/signals/verify" class="inline" id="verify-form"><button type="submit">Request verification event</button></form>` : ''}
 </section>

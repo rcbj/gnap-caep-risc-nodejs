@@ -22,7 +22,9 @@ Nothing needs to be configured. With no option at all:
 | `absoluteLifetime` | **30 days** (`0` turns it off) |
 | Single-flight rotation and compare-and-set | **on** |
 | Redaction of tokens and keys | **on** |
-| Ending sessions on Shared Signals events | **on when the application runs a `SignalsReceiver`**; nothing changes without one |
+| Ending sessions on Shared Signals events | **on when the application runs a `SignalsReceiver`**, for the same events as before (`DEFAULT_ENDING_EVENTS`); nothing changes without one |
+| Ending sessions on credential-change, token-claims-change, identifier-changed | **off**: opt in with `endOn` and `CREDENTIAL_ENDING_EVENTS` |
+| Dropping the client's kept rotations on an ending event | **off** unless the receiver is given `client` |
 | `cacheKeyProvider` | **off**: the random in-memory key |
 | GNAP key binding | unchanged: every token is bound to the client's key, a `bearer` token is refused |
 
@@ -61,7 +63,7 @@ An **application's own `SessionIndex`** (shared by several processes) is given v
 
 ## Revocation on Shared Signals
 
-When the application runs a `SignalsReceiver`, an event in `endOn` ends the matching local sessions through the index (so an event received by one process ends a session another process created, when they share an index) and calls `onEndSessions`. The default `endOn`, `DEFAULT_ENDING_EVENTS`, is CAEP `session-revoked`, `credential-change` and `token-claims-change`, and RISC `account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked` and `identifier-changed`. A `session-revoked` naming a provider session ends only the sessions from it; every other event ends every session of the person. After a `token-claims-change` the person signs in again and gets the new claims.
+When the application runs a `SignalsReceiver`, an event in `endOn` ends the matching local sessions through the index (so an event received by one process ends a session another process created, when they share an index) and calls `onEndSessions`. The default `endOn`, `DEFAULT_ENDING_EVENTS`, is unchanged: CAEP `session-revoked`, and RISC `account-disabled`, `account-purged`, `credential-compromise` and `sessions-revoked`. **Opt in** to CAEP `credential-change` and `token-claims-change` and RISC `identifier-changed` with `endOn: [...DEFAULT_ENDING_EVENTS, ...CREDENTIAL_ENDING_EVENTS]` (and add `identifier-changed` to `eventsRequested`). A `session-revoked` naming a provider session ends only the sessions from it; every other event ends every session of the person. After a `token-claims-change` the person signs in again and gets the new claims.
 
 Give the receiver `client: gnap` and an ending event also calls `gnap.forget(subject)`: the rotations the client kept for that person (or provider session) are dropped, and a rotation of theirs in flight is not kept or handed back.
 
@@ -77,7 +79,7 @@ The session index has no idle timeout: nothing tells it when a session is used, 
 
 ## Redaction
 
-A `Grant`, its `continue` and `manage` handles, a `PendingGrant`, a key provider and the index print `[redacted]` from `String()` and `util.inspect`. A `Grant` keeps its tokens in `JSON.stringify`, because an application stores grants in its own session store; seal what it stores. A `GnapError`'s `continuation` is not enumerable and is redacted. The library logs no token.
+A `Grant`, its `continue` and `manage` handles, a `PendingGrant`, a key provider and the index print `[redacted]` from `String()` and `util.inspect`. A `Grant` keeps its tokens in `JSON.stringify`, because an application stores grants in its own session store; seal what it stores. A `GnapError`'s `continuation` is not enumerable and is redacted. An error's message names a status and at most an `error` code, never a response body. The library logs no token.
 
 ## Wiping
 
