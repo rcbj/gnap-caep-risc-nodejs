@@ -375,7 +375,7 @@ export class GnapClient {
       running = this.#rotateNow(grant).then((next) => {
         // Revoked or ended while the request ran: its result is not kept, and not handed back.
         if (this.#ended(grant, startedAt)) throw new GnapError('validation', 'the grant ended while its token was rotated');
-        this.#rotated.compareAndSet(key, this.#rotated.get(key)?.version, next, next.expiresAt);
+        this.#rotated.compareAndSet(key, this.#rotated.get(key)?.version, next, next.expiresAt, this.#tagsOf(next));
         return next;
       }, (err: unknown) => {
         // The handle was already spent: another call may have rotated it a moment ago. Read once more.
@@ -439,13 +439,17 @@ export class GnapClient {
       this.#forgotten.set(ref, seq);
     }
     while (this.#forgotten.size > FORGOTTEN_REMEMBERED) this.#forgotten.delete(this.#forgotten.keys().next().value!);
-    this.#rotated.deleteWhere((grant) => {
-      const who = grant.subject;
-      if (!who) return false;
-      if (subject.idpSession) return who.sid === subject.idpSession;
-      if (subject.person && who.sub === subject.person) return true;
-      return !!subject.email && !!who.email && who.email.toLowerCase() === subject.email.toLowerCase();
-    });
+    // By the tags kept beside each entry: nothing is opened.
+    for (const ref of refs) this.#rotated.deleteTagged(ref);
+  }
+
+  /** The HMAC slots a kept rotation can be ended by: its person, email, provider session, continuation URI. */
+  #tagsOf(grant: Grant): string[] {
+    const subject = grant.subject;
+    return [
+      ...(subject ? this.#refsOf({ person: subject.sub, email: subject.email, idpSession: subject.sid }) : []),
+      ...(grant.continue ? [slotKey(this.#cacheKey, `revoked\u0000${grant.continue.uri}`)] : []),
+    ];
   }
 
   async #rotateNow(grant: Grant): Promise<Grant> {
@@ -515,7 +519,7 @@ export class GnapClient {
     this.#revoked.push(slot);
     this.#revokedSet.set(slot, (this.#revokedSet.get(slot) ?? 0) + 1);
     // A rotation kept for this grant is dropped with it.
-    this.#rotated.deleteWhere((grant) => grant.continue?.uri === uri);
+    this.#rotated.deleteTagged(slot);
   }
 
   #startPep(): void {
@@ -836,7 +840,7 @@ export class GnapClient {
   #sweep(): void {
     // The size bound is the cache's own, at the insert: expired entries go first, then the oldest.
     const cutoff = Date.now() - this.config.transactionTtlSec * 1000;
-    this.#pending.deleteWhere((pending) => pending.createdAt < cutoff);
+    this.#pending.deleteCreatedBefore(cutoff);
   }
 }
 

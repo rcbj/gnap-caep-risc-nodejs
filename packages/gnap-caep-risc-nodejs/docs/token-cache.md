@@ -30,7 +30,7 @@ Nothing needs to be configured. With no option at all:
 
 ## Encrypted entries
 
-Every entry is an envelope `{ v: 1, kid, nonce, ct }`: a fresh 12-byte nonce per write, and the ciphertext with its 16-byte tag appended (node:crypto `aes-256-gcm`). The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) concatenation of `iya-token-cache/v1`, the store's namespace, the entry's slot and the key id, so an entry moved to another slot or store does not open. An entry that does not open, names an unknown key, or is not an envelope is deleted and treated as absent: a pending grant is then not found (the person starts again), and a kept rotation is simply not used.
+Every entry is an envelope `{ v: 1, kid, nonce, ct }`: a fresh 12-byte nonce per write, and the ciphertext with its 16-byte tag appended (node:crypto `aes-256-gcm`). The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) concatenation of `iya-token-cache/v1`, the store's namespace, the entry's slot and the key id, so an entry moved to another slot or store does not open. An entry that does not authenticate, or is not an envelope, is deleted and treated as absent: a pending grant is then not found (the person starts again), and a kept rotation is simply not used. An entry under a key id this store does not know (another process may already have it, during a rolling rotation), or one read while the key provider throws (a KMS outage), is a miss for that read only and is **kept**.
 
 ## Key providers
 
@@ -42,7 +42,7 @@ interface CacheKeyProvider {
 }
 ```
 
-- `RandomCacheKeyProvider` is the default. Its keys die with the process. `destroy()` zero-fills them.
+- `RandomCacheKeyProvider` is the default. Its keys die with the process. `destroy()` zero-fills them. The key belongs to the store: every client, receiver or cache over one `MemorySessionIndex` (or one backing map) reads every entry in it. Each `GnapClient` has its own caches, and its own key for them.
 - `StaticCacheKeyProvider(keys, currentKid, indexKey)` takes 32-byte keys (a `Uint8Array` or base64url), for an application that wants its own. To rotate, add the new key and make it current: older entries stay readable by their `kid` until they expire. Keep `indexKey` the same.
 - A KMS: unwrap the keys once at start and pass a `StaticCacheKeyProvider`, or implement the interface. The library's stores are synchronous, so `current()` and `byId()` are too. No KMS SDK is a dependency of this library.
 
@@ -69,7 +69,7 @@ Give the receiver `client: gnap` and an ending event also calls `gnap.forget(sub
 
 ## Lifetimes
 
-Each entry carries `createdAt` and `lastUsedAt`. A read deletes an entry older than `absoluteLifetime` or unused for `idleTimeout`, or past its own expiry (a pending grant's `transactionTtlSec`, a token's `expires_in`), and reports it absent. `lastUsedAt` is written back at most once a minute, by compare-and-set on the version read. There are no timers; each store's size bound is kept at the insert (expired entries go first, then the oldest).
+Each entry carries `createdAt`, `lastUsedAt`, and a version: a random 64-bit generation made when the slot is created and a count within it, so a version read before a sign-out never matches the entry a later sign-in writes. A read deletes an entry older than `absoluteLifetime` or unused for `idleTimeout`, or past its own expiry (a pending grant's `transactionTtlSec`, a token's `expires_in`), and reports it absent. `lastUsedAt` is written back at most once a minute, by compare-and-set on the version read. There are no timers; each store's size bound is kept at the insert by dropping the oldest entries in insertion order, one step each, without opening or scanning anything. Ending a person's kept rotations (`forget`, `revoke`) goes by HMAC tags kept beside each entry, also without opening it.
 
 The session index has no idle timeout: nothing tells it when a session is used, and forgetting a live session would stop events from ending it. Its rows end at the `expiresAt` the application gives `track()`.
 

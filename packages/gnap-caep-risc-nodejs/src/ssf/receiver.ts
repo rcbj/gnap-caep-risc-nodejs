@@ -180,6 +180,9 @@ export class SignalsReceiver {
     };
     if (!options.sessionIndex) {
       this.#index = new MemorySessionIndex(options.cacheKeyProvider ? { cacheKeyProvider: options.cacheKeyProvider } : {});
+    } else if (options.sessionIndex instanceof MemorySessionIndex) {
+      // It seals and names its own rows with its own key; several receivers may share it.
+      this.#index = options.sessionIndex;
     } else if (options.cacheKeyProvider) {
       this.#index = new HashedSessionIndex(options.sessionIndex, options.cacheKeyProvider);
     } else {

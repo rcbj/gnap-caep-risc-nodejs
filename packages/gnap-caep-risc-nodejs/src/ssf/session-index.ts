@@ -2,7 +2,7 @@
 // A Shared Signals event names the provider's view — a person by their subject, a session by the
 // provider's session id (the ID token `sid`) — and this index turns that into local sessions to end.
 
-import { openEntry, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
+import { openEntryResult, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
 
 /** What one of the application's sessions is known by. */
 export interface TrackedSession {
@@ -49,7 +49,7 @@ interface Row {
 const NAMESPACE = 'ssf-session-index';
 
 /**
- * One process's memory, bounded: expired sessions go first, then the oldest. No row is keyed by what
+ * One process's memory, bounded: the oldest sessions go first. No row is keyed by what
  * it names: the local session id, the subject, the email and the provider session are each an
  * HMAC-SHA-256 slot, and the local session id a row hands back is sealed (AES-256-GCM) under the
  * index's key. A lookup reads only the rows its slot names.
@@ -62,6 +62,7 @@ export class MemorySessionIndex implements SessionIndex {
   readonly #max: number;
   readonly #key: CacheKeyProvider;
 
+  /** The key is this index's: every receiver given this one index reads every row, whichever wrote it. */
   constructor(options: number | MemorySessionIndexOptions = {}) {
     const resolved = typeof options === 'number' ? { max: options } : options;
     this.#max = resolved.max ?? 100_000;
@@ -108,14 +109,12 @@ export class MemorySessionIndex implements SessionIndex {
   add(session: TrackedSession): void {
     const slot = this.#slot('local', session.localId);
     this.#drop(slot);
-    if (this.#rows.size >= this.#max) {
-      const now = Date.now();
-      for (const [key, value] of this.#rows) if (value.expiresAt !== undefined && value.expiresAt <= now) this.#drop(key);
-      while (this.#rows.size >= this.#max) {
-        const oldest = this.#rows.keys().next().value;
-        if (oldest === undefined) break;
-        this.#drop(oldest);
-      }
+    // The bound, at the insert: the oldest rows go, by insertion order, one step each. Nothing is
+    // opened or scanned; an expired row is dropped when a lookup reaches it.
+    while (this.#rows.size >= this.#max) {
+      const oldest = this.#rows.keys().next().value;
+      if (oldest === undefined) break;
+      this.#drop(oldest);
     }
     const email = session.email?.toLowerCase();
     const row: Row = {
@@ -144,12 +143,12 @@ export class MemorySessionIndex implements SessionIndex {
         this.#drop(slot);
         continue;
       }
-      const plain = openEntry(this.#key, NAMESPACE, slot, row.envelope);
-      if (!plain) {
-        this.#drop(slot);
-        continue;
-      }
-      out.push(plain.toString('utf8'));
+      const opened = openEntryResult(this.#key, NAMESPACE, slot, row.envelope);
+      // Only a row that does not authenticate is dropped; an unknown key or a provider error is a
+      // miss for this lookup, and the row stays.
+      if (opened.kind === 'invalid') this.#drop(slot);
+      if (opened.kind !== 'ok') continue;
+      out.push(opened.plain.toString('utf8'));
     }
     return out;
   }

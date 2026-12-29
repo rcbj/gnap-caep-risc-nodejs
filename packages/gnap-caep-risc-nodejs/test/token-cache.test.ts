@@ -151,16 +151,102 @@ describe('token cache: the sealed memory store', () => {
     assert.equal(backing.get(slot)!.version, 1, 'a touch is not a new version');
   });
 
-  it('deletes an entry that does not open, and reports it absent', () => {
+  it('two stores over one map with no provider share the map\'s key, and read each other\'s entries', () => {
     const backing = new Map<string, StoredEntry>();
     const writer = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing });
     writer.set('a', 'A');
     const reader = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing });
-    assert.equal(reader.get('a'), undefined);
+    assert.equal(reader.get('a')?.value, 'A');
+    const elsewhere = new SealedMemoryCache<string>({ namespace: 't', max: 10 });
+    assert.equal(elsewhere.get('a'), undefined, 'another map has its own key');
+  });
+
+  it('deletes an entry only when it does not authenticate or is not an envelope', () => {
+    const backing = new Map<string, StoredEntry>();
+    const writer = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing });
+    writer.set('a', 'A');
     const slot = writer.slot('a');
-    backing.set(slot, { ...backing.get(slot)!, envelope: { v: 1, kid: 'x', nonce: '', ct: '' } });
+    const good = backing.get(slot)!;
+    const ct = Buffer.from(good.envelope.ct, 'base64url');
+    ct[0] = ct[0]! ^ 1;
+    backing.set(slot, { ...good, envelope: { ...good.envelope, ct: ct.toString('base64url') } });
     assert.equal(writer.get('a'), undefined);
-    assert.equal(backing.size, 0);
+    assert.equal(backing.size, 0, 'a tag failure deletes');
+    writer.set('b', 'B');
+    const slotB = writer.slot('b');
+    backing.set(slotB, { ...backing.get(slotB)!, envelope: { v: 1, kid: 'x', nonce: '', ct: '' } });
+    assert.equal(writer.get('b'), undefined);
+    assert.equal(backing.size, 0, 'a malformed envelope deletes');
+  });
+
+  it('keeps the entry when the key provider throws, and finds it once the provider works again', () => {
+    const real = new RandomCacheKeyProvider();
+    let failing = true;
+    const flaky = {
+      current: () => real.current(),
+      indexKey: () => real.indexKey(),
+      byId: (kid: string) => {
+        if (failing) {
+          failing = false;
+          throw new Error('KMS unavailable');
+        }
+        return real.byId(kid);
+      },
+    };
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing, cacheKeyProvider: flaky });
+    cache.set('a', 'A');
+    assert.equal(cache.get('a'), undefined, 'a miss for that read');
+    assert.equal(backing.size, 1, 'the entry is kept');
+    assert.equal(cache.get('a')?.value, 'A');
+  });
+
+  it('keeps an entry under a key id this store does not know: another process may know it', () => {
+    const index = randomBytes(32);
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const backing = new Map<string, StoredEntry>();
+    const a = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', index) });
+    const b = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', index) });
+    a.set('s', 'written with k2');
+    assert.equal(b.get('s'), undefined, 'B misses');
+    assert.equal(backing.size, 1, 'the entry survives');
+    assert.equal(a.get('s')?.value, 'written with k2', 'A still reads it');
+  });
+
+  it('a version read before a delete does not match the entry created after it', () => {
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10 });
+    cache.set('s', 'old tokens');
+    const read = cache.get('s')!;
+    cache.delete('s');
+    cache.set('s', 'new sign-in');
+    assert.equal(cache.compareAndSet('s', read.version, 'restored old tokens'), false);
+    assert.equal(cache.get('s')?.value, 'new sign-in', 'the new entry is untouched');
+    const backing = new Map<string, StoredEntry>();
+    const one = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing });
+    one.set('x', 'v');
+    const generation = backing.get(one.slot('x'))!.generation;
+    one.delete('x');
+    one.set('x', 'v');
+    assert.notEqual(backing.get(one.slot('x'))!.generation, generation);
+    assert.equal(backing.get(one.slot('x'))!.version, 1);
+  });
+
+  it('evicts by the size bound without opening any entry', () => {
+    const real = new RandomCacheKeyProvider();
+    let opened = 0;
+    const counting = { current: () => real.current(), indexKey: () => real.indexKey(), byId: (kid: string) => { opened += 1; return real.byId(kid); } };
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 100, cacheKeyProvider: counting });
+    for (let i = 0; i < 1000; i += 1) cache.set(`id-${i}`, `v${i}`, i % 2 ? Date.now() - 1 : undefined);
+    assert.equal(cache.size, 100);
+    assert.equal(cache.deleteCreatedBefore(Date.now() + 1), 100);
+    assert.equal(opened, 0);
+    const index = new MemorySessionIndex({ max: 50, cacheKeyProvider: counting });
+    for (let i = 0; i < 500; i += 1) index.add({ localId: `L${i}`, person: `p${i}`, expiresAt: new Date(Date.now() + 60_000) });
+    assert.equal(index.size, 50);
+    assert.equal(opened, 0);
+    assert.deepEqual(index.byPerson('p499'), ['L499']);
+    assert.deepEqual(index.byPerson('p0'), [], 'the oldest went first');
   });
 
   it('compare-and-set writes over the version read only, and never over a deleted slot', () => {

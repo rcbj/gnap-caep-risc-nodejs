@@ -245,14 +245,12 @@ describe('the receiver ends exactly the sessions an event names, through a share
 
   function pair(index: MemorySessionIndex, forgotten: unknown[] = [], endOn?: readonly string[]) {
     const ended: string[][] = [];
-    // One key for both processes, as an application with a shared index configures it.
-    const cacheKeyProvider = new RandomCacheKeyProvider();
+    // No key given: the shared index's own key serves both receivers.
     const make = () => new SignalsReceiver({
       transmitter: stub.url,
       headers: () => ({ authorization: 'GNAP app-token' }),
       onEndSessions: (ids) => { ended.push([...ids].sort()); },
       sessionIndex: index,
-      cacheKeyProvider,
       client: { forget: (subject) => { forgotten.push(subject); } },
       ...(endOn ? { endOn } : {}),
       pollIntervalMs: 60_000,
@@ -296,7 +294,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
       polling.stop();
       tracking.stop();
       assert.deepEqual(ended, expected.length ? [expected] : []);
-      assert.deepEqual(index.byPerson('urn:uuid:bob'), [], 'bob is in the index under an HMAC slot, not his subject');
+      assert.deepEqual(index.byPerson('urn:uuid:bob'), ['L-b1'], 'bob\'s session is untouched');
       assert.equal(index.size, 3 - expected.length, 'exactly the ended sessions left the shared index');
       assert.equal(forgotten.length, expected.length ? 1 : 0, 'the client is told to forget the subject of an ending event only');
     });
@@ -354,9 +352,19 @@ describe('the receiver ends exactly the sessions an event names, through a share
     plain.stop();
     assert.deepEqual(ended, [['L-x']]);
     assert.deepEqual(warned, []);
-    const own = new MemorySessionIndex();
+    new SignalsReceiver({ transmitter: stub.url, onEndSessions: () => undefined, sessionIndex: new MemorySessionIndex(), log });
+    assert.deepEqual(warned, [], 'a MemorySessionIndex protects its own rows');
+    const own = { add() {}, remove() {}, byPerson: () => [], byEmail: () => [], byIdpSession: () => [] };
     new SignalsReceiver({ transmitter: stub.url, onEndSessions: () => undefined, sessionIndex: own, log });
     assert.equal(warned.length, 1);
     assert.match(warned[0]!, /cacheKeyProvider/);
+    const seen: string[] = [];
+    const hashing = new SignalsReceiver({
+      transmitter: stub.url, onEndSessions: () => undefined, log, cacheKeyProvider: new RandomCacheKeyProvider(),
+      sessionIndex: { ...own, add: (one: { person?: string }) => { seen.push(String(one.person)); } },
+    });
+    await hashing.track(session('L-h', 'hannah', 'IDP-H'));
+    assert.equal(warned.length, 1);
+    assert.ok(seen.length === 1 && !seen[0]!.includes('hannah'), 'an application index with a key is handed HMAC slots');
   });
 });

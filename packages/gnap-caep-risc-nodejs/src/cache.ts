@@ -160,24 +160,47 @@ export function sealEntry(provider: CacheKeyProvider, namespace: string, slot: s
   return { v: 1, kid, nonce: nonce.toString('base64url'), ct: ct.toString('base64url') };
 }
 
-/** Opens an entry, or answers undefined when it is not one, names an unknown key, or does not authenticate. */
-export function openEntry(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown): Buffer | undefined {
-  if (!envelope || typeof envelope !== 'object') return undefined;
+/**
+ * What opening an entry came to. Only `invalid` (not an envelope, or the tag does not authenticate)
+ * means the entry is bad and may be deleted. `unknown-kid` (another process may already hold that key,
+ * during a rolling rotation) and `provider-error` (the key provider threw: a KMS outage) are misses
+ * for this read only, and the entry is kept.
+ */
+export type OpenResult =
+  | { kind: 'ok'; plain: Buffer }
+  | { kind: 'invalid' }
+  | { kind: 'unknown-kid' }
+  | { kind: 'provider-error' };
+
+/** Opens an entry and says why when it does not open. */
+export function openEntryResult(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown): OpenResult {
+  if (!envelope || typeof envelope !== 'object') return { kind: 'invalid' };
   const env = envelope as Partial<CacheEnvelope>;
-  if (env.v !== 1 || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return undefined;
-  const key = provider.byId(env.kid);
-  if (!key) return undefined;
+  if (env.v !== 1 || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return { kind: 'invalid' };
   const nonce = Buffer.from(env.nonce, 'base64url');
   const ct = Buffer.from(env.ct, 'base64url');
-  if (nonce.length !== 12 || ct.length < 16) return undefined;
+  if (nonce.length !== 12 || ct.length < 16) return { kind: 'invalid' };
+  let key: Uint8Array | undefined;
+  try {
+    key = provider.byId(env.kid);
+  } catch {
+    return { kind: 'provider-error' };
+  }
+  if (!key) return { kind: 'unknown-kid' };
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, nonce);
     decipher.setAAD(cacheAad(namespace, slot, env.kid));
     decipher.setAuthTag(ct.subarray(ct.length - 16));
-    return Buffer.concat([decipher.update(ct.subarray(0, ct.length - 16)), decipher.final()]);
+    return { kind: 'ok', plain: Buffer.concat([decipher.update(ct.subarray(0, ct.length - 16)), decipher.final()]) };
   } catch {
-    return undefined;
+    return { kind: 'invalid' };
   }
+}
+
+/** Opens an entry, or answers undefined when it is not one, names an unknown key, or does not authenticate. */
+export function openEntry(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown): Buffer | undefined {
+  const result = openEntryResult(provider, namespace, slot, envelope);
+  return result.kind === 'ok' ? result.plain : undefined;
 }
 
 /** Lifetimes, in milliseconds. `0` turns that one off. */
@@ -199,11 +222,26 @@ export const DEFAULT_ABSOLUTE_LIFETIME = 30 * 24 * 60 * 60 * 1000;
 /** `lastUsedAt` is written back at most this often, so reads stay cheap. */
 const TOUCH_EVERY = 60_000;
 
-/** One stored entry: sealed value, version, and its times. */
+/** The random key of each backing map that was given no provider: the key is the store's. */
+const BACKING_KEYS = new WeakMap<Map<string, StoredEntry>, RandomCacheKeyProvider>();
+
+/** A version as {@link SealedMemoryCache.get} hands it out: the generation and the count within it. */
+export type CacheVersion = string;
+
+const versionOf = (entry: StoredEntry): CacheVersion => `${entry.generation}.${entry.version}`;
+
+/** One stored entry: sealed value, version, and its times. Nothing here names a person or a token. */
 export interface StoredEntry {
   envelope: CacheEnvelope;
-  /** Increases by one on every write of the slot. */
+  /**
+   * Random (64 bits) when the slot is created, so a version read before a delete never matches the
+   * entry written after it, even though `version` starts again at 1.
+   */
+  generation: string;
+  /** Increases by one on every write within a generation. */
   version: number;
+  /** HMAC slots of what may end the entry (a person, a revoked URI), for deletion without opening it. */
+  tags?: string[];
   createdAt: number;
   lastUsedAt: number;
   /** When the value itself ends (a token's expiry), epoch milliseconds. */
@@ -215,7 +253,10 @@ export interface SealedCacheOptions extends TokenCacheOptions {
   namespace: string;
   /** At most this many entries; the insert makes room, expired first and then the oldest. */
   max: number;
-  /** The backing map. Two caches given one map and one provider see each other's writes. */
+  /**
+   * The backing map. Caches over one map see each other's writes: without a `cacheKeyProvider` they
+   * share the map's own random key, which belongs to the map, not to any one cache over it.
+   */
   backing?: Map<string, StoredEntry>;
   /** The clock. Tests move it. */
   now?: () => number;
@@ -237,7 +278,16 @@ export class SealedMemoryCache<T> {
 
   constructor(options: SealedCacheOptions) {
     this.#map = options.backing ?? new Map();
-    this.#provider = options.cacheKeyProvider ?? new RandomCacheKeyProvider();
+    let provider = options.cacheKeyProvider;
+    if (!provider) {
+      provider = BACKING_KEYS.get(this.#map);
+      if (!provider) {
+        const made = new RandomCacheKeyProvider();
+        BACKING_KEYS.set(this.#map, made);
+        provider = made;
+      }
+    }
+    this.#provider = provider;
     this.#namespace = options.namespace;
     this.#max = options.max;
     this.#idle = options.idleTimeout ?? DEFAULT_IDLE_TIMEOUT;
@@ -262,19 +312,21 @@ export class SealedMemoryCache<T> {
     return false;
   }
 
-  #open(slot: string, entry: StoredEntry): T | undefined {
-    const plain = openEntry(this.#provider, this.#namespace, slot, entry.envelope);
-    if (!plain) return undefined;
+  /** The value, or why there is none: `bad` may be deleted, `miss` is kept (unknown key, provider error). */
+  #open(slot: string, entry: StoredEntry): { value: T } | 'bad' | 'miss' {
+    const opened = openEntryResult(this.#provider, this.#namespace, slot, entry.envelope);
+    if (opened.kind === 'invalid') return 'bad';
+    if (opened.kind !== 'ok') return 'miss';
     try {
-      return JSON.parse(plain.toString('utf8')) as T;
+      return { value: JSON.parse(opened.plain.toString('utf8')) as T };
     } catch {
-      return undefined;
+      return 'bad';
     } finally {
-      plain.fill(0);
+      opened.plain.fill(0);
     }
   }
 
-  #readSlot(slot: string): { value: T; version: number; entry: StoredEntry } | undefined {
+  #readSlot(slot: string): { value: T; version: CacheVersion; entry: StoredEntry } | undefined {
     const entry = this.#map.get(slot);
     if (!entry) return undefined;
     const now = this.#now();
@@ -282,21 +334,23 @@ export class SealedMemoryCache<T> {
       this.#map.delete(slot);
       return undefined;
     }
-    const value = this.#open(slot, entry);
-    if (value === undefined) {
+    const opened = this.#open(slot, entry);
+    if (opened === 'bad') {
       this.#map.delete(slot);
       return undefined;
     }
+    if (opened === 'miss') return undefined;
+    const value = opened.value;
     if (now - entry.lastUsedAt >= TOUCH_EVERY) {
       // Compare-and-set on the version read: a write in between keeps its own times.
       const still = this.#map.get(slot);
-      if (still && still.version === entry.version) this.#map.set(slot, { ...still, lastUsedAt: now });
+      if (still && versionOf(still) === versionOf(entry)) this.#map.set(slot, { ...still, lastUsedAt: now });
     }
-    return { value, version: entry.version, entry };
+    return { value, version: versionOf(entry), entry };
   }
 
   /** The value for `id` and its version, or undefined. */
-  get(id: string): { value: T; version: number } | undefined {
+  get(id: string): { value: T; version: CacheVersion } | undefined {
     const read = this.#readSlot(this.slot(id));
     return read && { value: read.value, version: read.version };
   }
@@ -313,18 +367,33 @@ export class SealedMemoryCache<T> {
     return this.get(id) !== undefined;
   }
 
-  #write(slot: string, value: T, version: number, createdAt: number, expiresAt: number | undefined): void {
+  #write(slot: string, value: T, before: StoredEntry | undefined, expiresAt: number | undefined, tags: string[] | undefined): CacheVersion {
     const plain = Buffer.from(JSON.stringify(value), 'utf8');
     const envelope = sealEntry(this.#provider, this.#namespace, slot, plain);
     plain.fill(0);
     const now = this.#now();
-    if (!this.#map.has(slot)) this.#makeRoom(now);
-    this.#map.set(slot, { envelope, version, createdAt, lastUsedAt: now, ...(expiresAt !== undefined ? { expiresAt } : {}) });
+    const live = before && !this.#ended(before, now) ? before : undefined;
+    // An ended entry is replaced by a new one at the end of the map, so map order stays creation order.
+    if (before && !live) this.#map.delete(slot);
+    if (!this.#map.has(slot)) this.#makeRoom();
+    const entry: StoredEntry = {
+      envelope,
+      generation: live?.generation ?? randomBytes(8).toString('base64url'),
+      version: (live?.version ?? 0) + 1,
+      createdAt: live?.createdAt ?? now,
+      lastUsedAt: now,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      ...(tags?.length ? { tags } : {}),
+    };
+    this.#map.set(slot, entry);
+    return versionOf(entry);
   }
 
-  #makeRoom(now: number): void {
-    if (this.#map.size < this.#max) return;
-    for (const [slot, entry] of this.#map) if (this.#ended(entry, now)) this.#map.delete(slot);
+  /**
+   * The size bound, at the insert: the oldest entries go first, by the map's insertion order. One
+   * step per eviction; nothing is opened, and nothing else is scanned.
+   */
+  #makeRoom(): void {
     while (this.#map.size >= this.#max) {
       const oldest = this.#map.keys().next().value;
       if (oldest === undefined) break;
@@ -332,25 +401,52 @@ export class SealedMemoryCache<T> {
     }
   }
 
-  /** Writes `value` for `id` whatever is there. Answers the new version. */
-  set(id: string, value: T, expiresAt?: number): number {
+  /**
+   * Writes `value` for `id` whatever is there. Answers the new version. `tags` are HMAC slots that
+   * {@link SealedMemoryCache.deleteTagged} can end the entry by without opening it.
+   */
+  set(id: string, value: T, expiresAt?: number, tags?: string[]): CacheVersion {
     const slot = this.slot(id);
-    const before = this.#map.get(slot);
-    const version = (before?.version ?? 0) + 1;
-    this.#write(slot, value, version, before && !this.#ended(before, this.#now()) ? before.createdAt : this.#now(), expiresAt);
-    return version;
+    return this.#write(slot, value, this.#map.get(slot), expiresAt, tags);
   }
 
   /**
    * Writes `value` only when the slot is still at `expectedVersion` (`undefined`: only when it is
-   * empty). Answers whether it wrote. A slot deleted in between is not written again.
+   * empty). Answers whether it wrote. A slot deleted in between is not written again, and a version
+   * read before a delete does not match an entry created after it (its generation differs).
    */
-  compareAndSet(id: string, expectedVersion: number | undefined, value: T, expiresAt?: number): boolean {
+  compareAndSet(id: string, expectedVersion: CacheVersion | undefined, value: T, expiresAt?: number, tags?: string[]): boolean {
     const slot = this.slot(id);
     const before = this.#map.get(slot);
-    if (expectedVersion === undefined ? before !== undefined : before?.version !== expectedVersion) return false;
-    this.#write(slot, value, (before?.version ?? 0) + 1, before?.createdAt ?? this.#now(), expiresAt);
+    if (expectedVersion === undefined ? before !== undefined : !before || versionOf(before) !== expectedVersion) return false;
+    this.#write(slot, value, before, expiresAt, tags);
     return true;
+  }
+
+  /** Deletes every entry carrying `tag`, from the metadata alone. */
+  deleteTagged(tag: string): number {
+    let count = 0;
+    for (const [slot, entry] of this.#map) {
+      if (entry.tags?.includes(tag)) {
+        this.#map.delete(slot);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Deletes entries created before `cutoff`, oldest first, stopping at the first newer one: the map's
+   * order is creation order, so this is one step per deleted entry. Nothing is opened.
+   */
+  deleteCreatedBefore(cutoff: number): number {
+    let count = 0;
+    for (const [slot, entry] of this.#map) {
+      if (entry.createdAt >= cutoff) break;
+      this.#map.delete(slot);
+      count += 1;
+    }
+    return count;
   }
 
   delete(id: string): void {
