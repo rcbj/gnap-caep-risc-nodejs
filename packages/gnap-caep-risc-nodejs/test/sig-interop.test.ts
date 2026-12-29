@@ -122,7 +122,7 @@ describe('iya-sts signature interop vectors (JWS)', () => {
     const twisted = new Set<string>();
     const withMember = new Set<string>();
     const twist = (text: string) => `${text.slice(0, -1)}${alphabet[alphabet.indexOf(text.at(-1)!) ^ 1]}`;
-    // jose rows: ES256, RS256, ML-DSA-44, EdDSA on Ed25519; iya rows: ES256K, Ed448, SLH-DSA, a composite.
+    // jose rows: ES256, RS256, EdDSA on Ed25519; iya rows: ML-DSA-44, ES256K, Ed448, SLH-DSA, a composite.
     for (const name of ['ES256', 'RS256', 'ML-DSA-44', 'EdDSA-ed25519', 'ES256K', 'EdDSA-ed448', 'SLH-DSA-SHA2-128s', 'ML-DSA-44-ES256-draft07']) {
       const v = vectors.find((x) => x.file.endsWith(`/${name}.json`))!;
       const [h, p, s] = v.token.split('.') as [string, string, string];
@@ -146,8 +146,8 @@ describe('iya-sts signature interop vectors (JWS)', () => {
     }
     // jose rows and iya rows both, for the signature and for a key member.
     for (const set of [twisted, withMember]) {
-      assert.ok(['ES256', 'ML-DSA-44', 'EdDSA-ed25519'].every((n) => set.has(n)), [...set].join(', '));
-      assert.ok(['ES256K', 'SLH-DSA-SHA2-128s'].every((n) => set.has(n)), [...set].join(', '));
+      assert.ok(['ES256', 'EdDSA-ed25519'].every((n) => set.has(n)), [...set].join(', '));
+      assert.ok(['ES256K', 'ML-DSA-44', 'SLH-DSA-SHA2-128s'].every((n) => set.has(n)), [...set].join(', '));
     }
     // Header and payload: signed over the altered text, so only the decoder can refuse them.
     const pair = [['ES256', generateKeyPairSync('ec', { namedCurve: 'P-256' })], ['EdDSA', generateKeyPairSync('ed448')]] as const;

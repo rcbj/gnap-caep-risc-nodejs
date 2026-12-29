@@ -30,6 +30,9 @@ const valid = vectors.filter((v) => v.expect === 'valid');
 
 /** The `iya` rows, and the `jose` release (or event) each waits for. Moving one is a checklist item. */
 const IYA_ROWS: Record<string, string> = {
+  'ML-DSA-44': 'Node.js WebCrypto ML-DSA out of experimental status',
+  'ML-DSA-65': 'Node.js WebCrypto ML-DSA out of experimental status',
+  'ML-DSA-87': 'Node.js WebCrypto ML-DSA out of experimental status',
   ES256K: 'not planned by jose',
   'EdDSA/Ed448': 'not planned by jose',
   'SLH-DSA-SHA2-128s': 'a jose release with SLH-DSA',
@@ -43,6 +46,8 @@ const IYA_ROWS: Record<string, string> = {
   'ML-DSA-87-Ed448': 'a jose release with the composite signatures RFC',
 };
 
+/** An `iya` row the pinned jose verifies, held back by an experimental runtime feature (ML-DSA). */
+const joseVerifies = (v: { alg: string }) => JWS_ROWS.some((r) => r.alg === v.alg && r.joseVerifies);
 const rowName = (row: { alg: string; crv?: string }) => (row.crv ? `${row.alg}/${row.crv}` : row.alg);
 const vectorCrv = (v: Vector) => v.jwks.keys[0]?.crv;
 const minimal = (jwk: Jwk, alg: string) => {
@@ -91,8 +96,17 @@ describe('the JOSE provider table', () => {
     assert.deepEqual(missing, []);
   });
 
+  it('holds back ML-DSA only for the runtime: the pinned jose verifies its vectors', async () => {
+    const held = valid.filter(joseVerifies);
+    assert.deepEqual([...new Set(held.map((v) => v.alg))].sort(), ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']);
+    for (const v of held) {
+      const { payload } = await compactVerify(v.token, await importJWK(minimal(v.jwks.keys[0]!, v.alg), v.alg), { algorithms: [v.alg] });
+      assert.deepEqual(JSON.parse(Buffer.from(payload).toString('utf8')), v.payload, v.file);
+    }
+  });
+
   it(`finds every iya row still unsupported by jose ${JOSE_RELEASE}: a failure here means a row can move`, async () => {
-    for (const v of valid.filter((x) => jwsProvider(x.alg, vectorCrv(x)) === 'iya')) {
+    for (const v of valid.filter((x) => jwsProvider(x.alg, vectorCrv(x)) === 'iya' && !joseVerifies(x))) {
       const jwk = v.jwks.keys[0]!;
       await assert.rejects(
         (async () => compactVerify(v.token, await importJWK(minimal(jwk, v.alg), v.alg), { algorithms: [v.alg] }))(),
@@ -120,8 +134,8 @@ describe('the JOSE provider table', () => {
 describe('the JOSE providers under concurrency', () => {
   it('verifies and signs with standard and iya algorithms at once, released by one barrier', async () => {
     const mixed = [
-      ...['ES256', 'RS256', 'PS384', 'ML-DSA-44', 'EdDSA-ed25519'].map((n) => valid.find((v) => v.file.endsWith(`/${n}.json`))!),
-      ...['ES256K', 'EdDSA-ed448', 'SLH-DSA-SHA2-128s', 'ML-DSA-65-ES256-draft07', 'ML-DSA-87-Ed448-draft03'].map((n) => valid.find((v) => v.file.endsWith(`/${n}.json`))!),
+      ...['ES256', 'RS256', 'PS384', 'ES512', 'EdDSA-ed25519'].map((n) => valid.find((v) => v.file.endsWith(`/${n}.json`))!),
+      ...['ES256K', 'EdDSA-ed448', 'ML-DSA-44', 'SLH-DSA-SHA2-128s', 'ML-DSA-65-ES256-draft07', 'ML-DSA-87-Ed448-draft03'].map((n) => valid.find((v) => v.file.endsWith(`/${n}.json`))!),
     ];
     const bad = vectors.filter((v) => v.expect === 'invalid' && /\/(ES256|ES256K|ML-DSA-44|SLH-DSA-SHAKE-128s|ML-DSA-44-ES256-draft07)--/.test(v.file));
     assert.equal(mixed.filter(Boolean).length, 10);

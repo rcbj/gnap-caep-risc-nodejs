@@ -19,6 +19,12 @@ export interface JwsRow {
   readonly provider: JoseProvider;
   /** For an `iya` row: the `jose` release (or what must happen first) that would let the row move. */
   readonly awaiting?: string;
+  /**
+   * For an `iya` row that the pinned `jose` already verifies, but only through a runtime feature that
+   * is still experimental (ML-DSA on Node.js's WebCrypto). Such a row stays `iya` until the runtime
+   * drops the flag.
+   */
+  readonly joseVerifies?: true;
 }
 
 /** The `jose` release this table was checked against (package.json pins `^6.3.1`). */
@@ -27,6 +33,9 @@ export const JOSE_RELEASE = '6.3.1';
 const NO_JOSE_SECP256K1 = 'not planned: jose removed secp256k1 in v5, and WebCrypto has no secp256k1 curve';
 const NO_JOSE_ED448 = 'not planned: jose 6 verifies and signs EdDSA on Ed25519 only (it dropped Ed448)';
 const NO_JOSE_SLH = 'a jose release after WebCrypto defines SLH-DSA (none announced; jose 6.3.1 has ML-DSA only)';
+// jose 6.3.1 has ML-DSA, but in Node.js it runs on WebCrypto's ML-DSA, which Node.js still marks
+// experimental (it emits an ExperimentalWarning). The rows move when Node.js drops the flag.
+const NODE_EXPERIMENTAL_ML_DSA = 'the Node.js release that takes WebCrypto ML-DSA out of experimental status (jose 6.3.1 already verifies it)';
 const NO_JOSE_COMPOSITE = 'a jose release after draft-ietf-jose-pq-composite-sigs is published as an RFC (none announced)';
 
 export const JWS_ROWS: readonly JwsRow[] = Object.freeze([
@@ -43,9 +52,9 @@ export const JWS_ROWS: readonly JwsRow[] = Object.freeze([
   { alg: 'EdDSA', crv: 'Ed25519', provider: 'standard' },
   { alg: 'EdDSA', crv: 'Ed448', provider: 'iya', awaiting: NO_JOSE_ED448 },
   { alg: 'Ed25519', provider: 'standard' },
-  { alg: 'ML-DSA-44', provider: 'standard' },
-  { alg: 'ML-DSA-65', provider: 'standard' },
-  { alg: 'ML-DSA-87', provider: 'standard' },
+  { alg: 'ML-DSA-44', provider: 'iya', awaiting: NODE_EXPERIMENTAL_ML_DSA, joseVerifies: true },
+  { alg: 'ML-DSA-65', provider: 'iya', awaiting: NODE_EXPERIMENTAL_ML_DSA, joseVerifies: true },
+  { alg: 'ML-DSA-87', provider: 'iya', awaiting: NODE_EXPERIMENTAL_ML_DSA, joseVerifies: true },
   { alg: 'SLH-DSA-SHA2-128s', provider: 'iya', awaiting: NO_JOSE_SLH },
   { alg: 'SLH-DSA-SHAKE-128s', provider: 'iya', awaiting: NO_JOSE_SLH },
   { alg: 'ML-DSA-44-ES256', provider: 'iya', awaiting: NO_JOSE_COMPOSITE },

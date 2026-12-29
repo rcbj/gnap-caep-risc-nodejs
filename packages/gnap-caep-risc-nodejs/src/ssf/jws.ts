@@ -6,9 +6,10 @@
 // or an AKP key bound to another algorithm is not a candidate), and an RSA key of 2048 bits or more.
 //
 // The cryptography is a provider's, chosen by src/jose/algorithms.ts: panva's `jose` for RSA PKCS#1
-// v1.5 and PSS, ECDSA on P-256/P-384/P-521, EdDSA on Ed25519 and ML-DSA (RFC 9964 AKP keys); this
-// library's own code (src/jose/iya.ts) for ES256K, EdDSA on Ed448, SLH-DSA and the composite ML-DSA
-// algorithms of draft-ietf-jose-pq-composite-sigs, which no released `jose` supports. `jose` has no
+// v1.5 and PSS, ECDSA on P-256/P-384/P-521 and EdDSA on Ed25519; this library's own code
+// (src/jose/iya.ts) for ES256K, EdDSA on Ed448, ML-DSA (whose `jose` path rests on Node.js's
+// experimental WebCrypto ML-DSA), SLH-DSA and the composite ML-DSA algorithms of
+// draft-ietf-jose-pq-composite-sigs, which no released `jose` supports. `jose` has no
 // plugin interface, so the choice is made here, on the protected header's `alg`, before either runs.
 
 import { createPublicKey } from 'node:crypto';

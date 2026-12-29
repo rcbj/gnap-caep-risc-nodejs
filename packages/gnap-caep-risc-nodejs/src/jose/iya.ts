@@ -3,6 +3,7 @@
 // whose provider is `iya` — the algorithms no released `jose` supports:
 //
 // ECDSA on secp256k1 (ES256K, RFC 8812), EdDSA on Ed448 (RFC 8037, the key's crv decides),
+// ML-DSA-44/65/87 (FIPS 204, AKP keys; jose's ML-DSA rests on Node.js's experimental WebCrypto ML-DSA),
 // SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205, AKP keys), and the composite ML-DSA
 // algorithms of draft-ietf-jose-pq-composite-sigs (-07, and the two -03 kept: ML-DSA-65-Ed25519 and
 // ML-DSA-87-Ed448), in both the -07 (0x04 point, DER signature) and -03 (x || y, r || s) ECDSA forms.
@@ -47,6 +48,9 @@ const ALGS: Record<string, Spec> = {
   ES256K: { family: 'ec', hash: 'sha256', crv: 'secp256k1', size: 32 },
   // EdDSA here is the Ed448 row only; the Ed25519 row is jose's.
   EdDSA: { family: 'eddsa' },
+  'ML-DSA-44': { family: 'pq', ...ML_DSA_44 },
+  'ML-DSA-65': { family: 'pq', ...ML_DSA_65 },
+  'ML-DSA-87': { family: 'pq', ...ML_DSA_87 },
   'SLH-DSA-SHA2-128s': { family: 'pq', ...SLH_SHA2 },
   'SLH-DSA-SHAKE-128s': { family: 'pq', ...SLH_SHAKE },
   'ML-DSA-44-ES256': composite(ML_DSA_44, P256, 'COMPSIG-MLDSA44-ECDSA-P256-SHA256', sha256),
@@ -130,7 +134,7 @@ export function verifyBytes(alg: string, jwk: Jwk, data: Buffer, sig: Buffer): b
       const pub = keyOctets(jwk.pub);
       if (pub.length !== spec.pub) throw new Error(`the public key is ${pub.length} octets, not ${spec.pub}`);
       if (sig.length !== spec.sig) return false;
-      // Pure SLH-DSA with an empty context.
+      // Pure ML-DSA / SLH-DSA with an empty context.
       return verify(null, data, pqKey(spec, pub), sig);
     }
     case 'composite': return verifyComposite(spec, jwk, data, sig);

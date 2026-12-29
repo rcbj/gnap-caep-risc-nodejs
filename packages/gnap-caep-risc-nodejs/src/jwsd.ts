@@ -4,8 +4,8 @@
 // headerB64 + "." + that payload, not over a second encoding of it. ECDSA is raw R||S.
 //
 // `signDetachedJws` is what every request this library sends uses: the JWS is made by the provider
-// src/jose/algorithms.ts names for the key's algorithm (panva's `jose` for the classic algorithms
-// and ML-DSA, this library's own code for the rest). `detachedJws` is the same proof made
+// src/jose/algorithms.ts names for the key's algorithm (panva's `jose` for the classic algorithms,
+// this library's own code for the rest). `detachedJws` is the same proof made
 // synchronously, for the public, synchronous `GnapClient.authorizationHeaders()`: `jose` signs only
 // asynchronously, so that one path keeps this library's own serialization for every algorithm. The
 // two produce the same header and payload, and the same signature for the deterministic algorithms
