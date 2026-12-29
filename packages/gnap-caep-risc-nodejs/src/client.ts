@@ -148,7 +148,8 @@ export class GnapClient {
   readonly #used = new Set<string>();
   /** Continuation URIs this client revoked, by their slot, oldest first. */
   readonly #revoked: string[] = [];
-  readonly #revokedSet = new Set<string>();
+  /** How many times each slot is in {@link GnapClient.#revoked}, which keeps repeats as it always did. */
+  readonly #revokedSet = new Map<string, number>();
   /** People and provider sessions {@link GnapClient.forget} was told about, by slot, with the forget's sequence number. */
   readonly #forgotten = new Map<string, number>();
   #forgetSeq = 0;
@@ -505,10 +506,14 @@ export class GnapClient {
   rememberRevoked(uri: string | undefined): void {
     if (!uri) return;
     const slot = slotKey(this.#cacheKey, `revoked\u0000${uri}`);
-    if (this.#revokedSet.has(slot)) return;
-    if (this.#revoked.length >= REVOKED_REMEMBERED) this.#revokedSet.delete(this.#revoked.shift()!);
+    if (this.#revoked.length >= REVOKED_REMEMBERED) {
+      const oldest = this.#revoked.shift()!;
+      const left = (this.#revokedSet.get(oldest) ?? 1) - 1;
+      if (left > 0) this.#revokedSet.set(oldest, left);
+      else this.#revokedSet.delete(oldest);
+    }
     this.#revoked.push(slot);
-    this.#revokedSet.add(slot);
+    this.#revokedSet.set(slot, (this.#revokedSet.get(slot) ?? 0) + 1);
     // A rotation kept for this grant is dropped with it.
     this.#rotated.deleteWhere((grant) => grant.continue?.uri === uri);
   }
