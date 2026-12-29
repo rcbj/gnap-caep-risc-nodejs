@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { inspect } from 'node:util';
 import { after, before, describe, it } from 'node:test';
 import {
-  cacheAad, EVENT, GnapClient, GnapError, PUSH_FINISH_PARAM, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
+  cacheAad, EVENT, GnapClient, GnapError, PUSH_FINISH_PARAM, SignalsReceiver, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
   sealEntry, slotKey, StaticCacheKeyProvider, type CacheKeyProvider, type Grant, type SessionIndex, type TrackedSession,
 } from '../src/index.ts';
 import { SealedMemoryCache, type StoredEntry } from '../src/cache.ts';
@@ -581,6 +581,35 @@ describe('token cache: the client', { concurrency: 1 }, () => {
       }
       await assert.rejects(gnap.ensureFresh(expiring), /revoked/, 'and not afterwards either');
     }
+  });
+
+  it('the receiver forgets a person\'s grants before it calls onEndSessions, so a callback that throws leaves none live', async () => {
+    const gnap = clientOf(stub);
+    const grant = await signIn(stub, gnap, 'callback-throws');
+    const expiring = { ...grant, expiresAt: Date.now() + 1000 };
+    const kept = await gnap.ensureFresh(expiring);
+    assert.equal((await gnap.ensureFresh(expiring)).accessToken, kept.accessToken, 'the rotation is kept');
+    let during: string | undefined;
+    const errors: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.base, headers: () => ({ authorization: 'GNAP client-1' }), client: gnap, pollIntervalMs: 60_000,
+      log: { info() {}, warn() {}, error: (line: string) => { errors.push(line); } },
+      onEndSessions: async () => {
+        // By the time the application is told, the kept rotation is already gone.
+        during = (await gnap.ensureFresh(expiring)).accessToken;
+        throw new Error('the session store is down');
+      },
+    });
+    await receiver.track({ localId: 'L-callback', person: 'callback-throws' });
+    await receiver.start();
+    const jti = stub.signal('callback-throws', EVENT.accountDisabled);
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.ok(during, 'onEndSessions was called');
+    assert.notEqual(during, kept.accessToken, 'the kept rotation was forgotten before onEndSessions ran');
+    assert.ok(errors.some((line) => /onEndSessions threw .*still acknowledged/.test(line)));
+    assert.ok(stub.acked.includes(jti) && !stub.refused.includes(jti), 'the SET is acknowledged, as before');
   });
 
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {

@@ -75,6 +75,9 @@ export interface Stub {
   signal(sub: string, type?: string): string;
   /** Whether every queued SET has been acknowledged. */
   drained(): boolean;
+  /** Every SET jti a poll acknowledged, and every one it refused with setErrs. */
+  acked: string[];
+  refused: string[];
   close(): Promise<void>;
 }
 
@@ -87,6 +90,8 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
   const directGrants: string[] = [];
   const ssfAuthorization: string[] = [];
   const queue = new Map<string, string>();
+  const acked: string[] = [];
+  const refused: string[] = [];
   const streams: Record<string, unknown>[] = [];
   let addFailures = options.addFailures ?? 0;
 
@@ -224,8 +229,14 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
         if (path === '/ssf/verify') return out(204);
         if (path.startsWith('/ssf/poll/')) {
           const n = ++counts.poll;
-          for (const jti of body.ack ?? []) queue.delete(jti);
-          for (const jti of Object.keys(body.setErrs ?? {})) queue.delete(jti);
+          for (const jti of body.ack ?? []) {
+            acked.push(jti);
+            queue.delete(jti);
+          }
+          for (const jti of Object.keys(body.setErrs ?? {})) {
+            refused.push(jti);
+            queue.delete(jti);
+          }
           const wait = options.pollMs?.(n) ?? 0;
           if (wait) await sleep(wait);
           return out(200, { sets: Object.fromEntries(queue), moreAvailable: false });
@@ -267,6 +278,8 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
       return jti;
     },
     drained: () => queue.size === 0,
+    acked,
+    refused,
     close: () => new Promise<void>((resolve) => {
       server.closeAllConnections();
       server.close(() => resolve());

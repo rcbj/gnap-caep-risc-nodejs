@@ -77,6 +77,14 @@ Each entry carries `createdAt`, `lastUsedAt`, and a version: a random 64-bit gen
 
 The session index has no idle timeout: nothing tells it when a session is used, and forgetting a live session would stop events from ending it. Its rows end at the `expiresAt` the application gives `track()`. At its size bound it drops a row past that expiry first; only when none has ended does it drop the oldest live row, and then the receiver that tracked that session ends it through `onEndSessions`, with an event of type `SESSION_INDEX_EVICTED`, since no event could find it any more. A lookup that reaches a row it cannot open here (a key id this process does not hold, or a failing provider) throws `cache_key_unavailable` instead of answering fewer sessions, and the row is kept.
 
+## Push finish
+
+A push finish (`finishMethod: 'push'`) arrives with no browser and no pending id: only the `hash` and `interact_ref` the authorization server posts. By default `finishPush(body)` checks the hash against every pending grant, opening each one. The pending grants are bounded at the insert to **1001 entries** (`max: 1001`, the bound earlier releases kept: they trimmed to 1000 and then added the new one), and those older than `transactionTtlSec` are dropped before each insert, so one push finish opens at most 1001 entries, and usually only the grants started within `transactionTtlSec`.
+
+`pushFinishToken: true` makes a push finish open one entry: each grant's finish URI gets a random 32-byte `gnap_finish` query parameter, and `finishPush(body, { url })` looks the pending grant up by the token's HMAC slot. An unknown token finishes nothing. Without `url` the hash is checked against every pending grant, as by default.
+
+**It stays off by default because the finish URI then differs for every grant.** An authorization server that matches the finish URI against the client's registered finish URIs exactly — iya-sts does, and refuses an unregistered one in product mode — refuses every push finish URI that carries the token, so turning it on by default would stop push finishes working there. Turn it on only with an authorization server that accepts the extra query parameter on a registered finish URI.
+
 ## Rotation
 
 `rotate()` and `ensureFresh()` are single-flight per management handle: concurrent callers share one request, and a later caller with the old grant gets the kept result. The result is written by compare-and-set. When the server answers `invalid_rotation` or `invalid_continuation` for the handle just sent, the client reads its kept rotations once more and uses one another call made a moment earlier; otherwise the error is the caller's (sign in again). A grant revoked with `revoke()` or `rememberRevoked()`, or whose person was forgotten, while its rotation ran is not kept and the call fails. The kept rotations are this process's own: several processes do not share them.
