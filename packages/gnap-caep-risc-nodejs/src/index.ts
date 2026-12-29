@@ -15,7 +15,7 @@
  * @packageDocumentation
  */
 
-export { GnapClient } from './client.ts';
+export { GnapClient, PUSH_FINISH_PARAM } from './client.ts';
 export type { Continuation, FinishedGrant, Grant, GrantRequestOptions, PendingGrant, SecurityPosture } from './client.ts';
 export { defaultPdpUrl, IYA_PEP_SPEC, subjectId, subjectProperties, POLICIES_CHANGED_EVENT, wantsEvents } from './pep.ts';
 export type { AccessRequest, Decision, DecisionView, EmbeddedPep, Obligation } from './pep.ts';
@@ -32,10 +32,10 @@ export type { ClientKey, KeyProof, PublicJwk } from './keys.ts';
 export { personFrom } from './subject.ts';
 export type { Person } from './subject.ts';
 export { createSelfSignedKeyPair } from './x509.ts';
-export { SignalsReceiver } from './ssf/receiver.ts';
+export { SESSION_INDEX_EVICTED, SignalsReceiver } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions, SignedRequest } from './ssf/receiver.ts';
 export { HashedSessionIndex, MemorySessionIndex, trackedFromPerson } from './ssf/session-index.ts';
-export type { MemorySessionIndexOptions, SessionIndex, TrackedSession } from './ssf/session-index.ts';
+export type { MemorySessionIndexOptions, SessionEvictedListener, SessionIndex, TrackedSession } from './ssf/session-index.ts';
 export {
   RandomCacheKeyProvider, StaticCacheKeyProvider, slotKey, sealEntry, openEntry, cacheAad,
   DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME,

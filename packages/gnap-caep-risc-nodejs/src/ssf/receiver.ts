@@ -27,6 +27,23 @@ import type { CacheKeyProvider } from '../cache.ts';
 const POLL_METHOD = 'urn:ietf:rfc:8936';
 
 /**
+ * The type of the {@link SignalEvent} `onEndSessions` is given when the session index had to drop a
+ * live row at its size bound: the session it named ends too, since no event could find it any more.
+ * Not a Shared Signals event: nothing was received, and its `jti` is empty.
+ */
+export const SESSION_INDEX_EVICTED = 'urn:iya:gnap-caep-risc:session-index-evicted';
+
+/** How many handled SET `jti`s are remembered, so a redelivery of one is acknowledged without acting twice. */
+const APPLIED_REMEMBERED = 10_000;
+
+/**
+ * A SET that could not be applied because a store or a key could not be read or written. It is
+ * neither acknowledged nor reported as an error, so the transmitter delivers it again (RFC 8936
+ * section 2.4); an error would make it drop the SET.
+ */
+class Redeliver extends Error {}
+
+/**
  * The `error` code of an error answer, for a message: never the body itself, which may carry SETs or
  * anything else the transmitter put there. Only a short token of safe characters is shown.
  */
@@ -91,7 +108,7 @@ export interface SignalsReceiverOptions {
    * person (or provider session) it names is not handed a new token afterwards. Pass the client
    * whose grants the tracked sessions hold.
    */
-  client?: { forget(subject: SubjectRef): void };
+  client?: { forget(subject: SubjectRef, eventType?: string): void };
   /** A description of the stream, shown at the transmitter. */
   description?: string;
   /** How long to wait between polls when nothing was waiting, in milliseconds. Default 5000. */
@@ -149,6 +166,8 @@ export class SignalsReceiver {
   #inflight: Promise<boolean> | undefined;
   readonly #handlers = new Map<string, Array<(event: SignalEvent) => void | Promise<void>>>();
   readonly #tracked = new Map<string, TrackedSession>();
+  /** SET `jti`s already handled, oldest first, so a redelivery is acknowledged and not applied again. */
+  readonly #applied = new Set<string>();
   /** Subjects the transmitter has been told to add, by their JSON. */
   readonly #added = new Set<string>();
   /** Subjects whose Add Subject failed, retried before the next poll. */
@@ -190,6 +209,28 @@ export class SignalsReceiver {
       this.#options.log.warn('ssf: the application\'s sessionIndex is given subjects, emails and provider session ids as they are; set cacheKeyProvider to give it HMAC slots instead');
     }
     this.#eventsRequested = [...(options.eventsRequested ?? DEFAULT_EVENTS_REQUESTED)];
+    if (this.#index instanceof MemorySessionIndex) this.#index.onEvict((localId) => this.#evicted(localId));
+  }
+
+  /** A live row the index's size bound dropped: the session it named is ended, since no event can find it now. */
+  #evicted(localId: string | undefined): void {
+    if (localId === undefined) {
+      this.#options.log.error('ssf: the session index dropped a live row it could not read at its size bound; raise its max');
+      return;
+    }
+    // The receiver that tracked the session ends it; another receiver sharing the index leaves it.
+    const gone = this.#tracked.get(localId);
+    if (!gone) return;
+    this.#tracked.delete(localId);
+    const event: SignalEvent = { type: SESSION_INDEX_EVICTED, payload: {}, subject: {}, jti: '', sessions: [localId], ended: true };
+    void (async () => {
+      try {
+        await this.#options.onEndSessions([localId], event);
+      } catch (err) {
+        this.#options.log.error(`ssf: onEndSessions threw for a session the index had to drop: ${(err as Error).message}`);
+      }
+      await this.#syncSessions([gone]);
+    })();
   }
 
   /** The stream the receiver is polling, once started. */
@@ -451,10 +492,21 @@ export class SignalsReceiver {
     }
     const body = (answer.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
+      if (this.#applied.has(jti)) {
+        // Delivered again after it was handled (its acknowledgement was lost): acknowledged, not applied twice.
+        this.#ack.push(jti);
+        continue;
+      }
       try {
         await this.#handle(jti, token);
+        this.#applied.add(jti);
+        if (this.#applied.size > APPLIED_REMEMBERED) this.#applied.delete(this.#applied.values().next().value!);
         this.#ack.push(jti);
       } catch (err) {
+        if (err instanceof Redeliver) {
+          this.#options.log.warn(`ssf: SET ${jti} is not acknowledged and will be delivered again: ${err.message}`);
+          continue;
+        }
         const description = (err as Error).message;
         this.#options.log.warn(`ssf: SET ${jti} refused: ${description}`);
         this.#errs[jti] = { err: err instanceof GnapError && err.code === 'signature' ? 'invalid_key' : 'invalid_request', description };
@@ -485,15 +537,14 @@ export class SignalsReceiver {
 
     for (const [type, body] of Object.entries(events)) {
       const subject = subjectOf(payload.sub_id ?? body?.subject, this.#config!.issuer);
-      const sessions = await this.#sessionsFor(type, subject);
+      const sessions = await this.#store(`looking up the sessions of ${type}`, () => this.#sessionsFor(type, subject));
       const ending = this.#options.endOn.includes(type);
       if (ending && this.#options.client) {
-        // Before the application ends its sessions: a rotation of theirs in flight is not kept.
-        try {
-          this.#options.client.forget(subject);
-        } catch (err) {
-          this.#options.log.error(`ssf: the client did not forget the subject of ${type}: ${(err as Error).message}`);
-        }
+        // Before the application ends its sessions: a rotation of theirs in flight is not kept. Only a
+        // session-revoked is narrowed to its provider session; every other event names the person.
+        const client = this.#options.client;
+        const named = type === EVENT.sessionRevoked ? subject : this.#personOf(subject);
+        await this.#store(`forgetting the subject of ${type}`, () => client.forget(named, type));
       }
       const ends = ending && sessions.length > 0;
       const event: SignalEvent = {
@@ -514,7 +565,7 @@ export class SignalsReceiver {
             const one = this.#tracked.get(id);
             if (one) gone.push(one);
             this.#tracked.delete(id);
-            await this.#index.remove(id);
+            await this.#store(`removing a session ended by ${type}`, () => this.#index.remove(id));
           }
           await this.#syncSessions(gone);
         }
@@ -530,17 +581,37 @@ export class SignalsReceiver {
   }
 
   /**
-   * The local sessions an event names. A session event with a provider session names only the local
-   * sessions started from it; otherwise every local session of the person (by subject, then email).
+   * Runs a session index or client call for an event. Any failure there — a store error, a key
+   * provider that is unavailable, a row under a key this process does not hold — leaves the SET
+   * unacknowledged so it is delivered again, rather than acknowledging an event that was not applied.
+   */
+  async #store<T>(what: string, call: () => T | Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (err) {
+      const code = err instanceof GnapError ? ` (${err.code})` : '';
+      throw new Redeliver(`${what} failed${code}`, { cause: err });
+    }
+  }
+
+  /** The person a subject names, without its provider session; the session alone when it names nobody else. */
+  #personOf(subject: SubjectRef): SubjectRef {
+    if (!subject.person && !subject.email) return subject;
+    return { ...(subject.person ? { person: subject.person } : {}), ...(subject.email ? { email: subject.email } : {}) };
+  }
+
+  /**
+   * The local sessions an event names. Only a CAEP session-revoked with a provider session is narrowed
+   * to the local sessions started from it. Every other event — an account, a credential, a RISC
+   * sessions-revoked — names every local session of the person (by subject, then email), even when its
+   * complex subject also carries a session; a provider session alone is used only when it names nobody else.
    */
   async #sessionsFor(type: string, subject: SubjectRef): Promise<string[]> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
-    if (subject.idpSession) {
-      const found = await this.#index.byIdpSession(subject.idpSession);
-      if (found.length || type === EVENT.sessionRevoked) return found;
-    }
+    if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
     if (subject.email) return this.#index.byEmail(subject.email);
+    if (subject.idpSession) return this.#index.byIdpSession(subject.idpSession);
     return [];
   }
 

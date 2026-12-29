@@ -25,7 +25,7 @@ import {
 } from './pep.ts';
 import { personFrom, type Person } from './subject.ts';
 import type { Jwk } from './ssf/jws.ts';
-import type { SubjectRef } from './ssf/events.ts';
+import { EVENT, type SubjectRef } from './ssf/events.ts';
 
 const FRONT_CHANNEL = ['access_token', 'id_token', 'token', 'value', 'continue', 'refresh_token'];
 /** How many revoked continuation URIs {@link GnapClient.decideGrant} remembers. */
@@ -34,6 +34,15 @@ const REVOKED_REMEMBERED = 10_000;
 const FORGOTTEN_REMEMBERED = 10_000;
 /** GNAP errors that say the management or continuation token just sent is no longer good. */
 const SPENT_HANDLE = ['invalid_rotation', 'invalid_continuation'];
+/** The query parameter of a push finish URI that names its pending grant (`pushFinishToken`). */
+export const PUSH_FINISH_PARAM = 'gnap_finish';
+
+/** `uri` with one more query parameter. */
+function withQuery(uri: string, name: string, value: string): string {
+  const url = new URL(uri);
+  url.searchParams.append(name, value);
+  return url.toString();
+}
 
 /** A grant whose `toString` and `util.inspect` show no token. JSON keeps them, for the application's own store. */
 function redactedGrant(grant: Grant): Grant {
@@ -167,6 +176,8 @@ export class GnapClient {
   readonly #rotating = new Map<string, Promise<Grant>>();
   /** The rotation each recent management handle produced, so a caller holding the old grant gets the new one. Sealed. */
   readonly #rotated: SealedMemoryCache<Grant>;
+  /** With `pushFinishToken`: the pending grant id each push finish URI's token names. Sealed. */
+  readonly #pushTokens: SealedMemoryCache<string> | undefined;
   #jwksLoading: Promise<Jwk[]> | undefined;
 
   private constructor(config: ResolvedConfig, cache: TokenCacheOptions = {}) {
@@ -179,6 +190,9 @@ export class GnapClient {
     };
     this.#pending = new SealedMemoryCache<StoredPending>({ namespace: 'gnap-pending', max: 1001, ...lifetimes });
     this.#rotated = new SealedMemoryCache<Grant>({ namespace: 'gnap-rotated', max: 1000, ...lifetimes });
+    this.#pushTokens = cache.pushFinishToken
+      ? new SealedMemoryCache<string>({ namespace: 'gnap-push-finish', max: 1001, ...lifetimes })
+      : undefined;
     this.#subIdFormats = [...config.subIdFormats];
     this.#assertionFormats = [...config.assertionFormats];
     this.#startPep();
@@ -273,6 +287,8 @@ export class GnapClient {
     const access = options.access ?? this.config.access;
     if (!Array.isArray(access) || !access.length) throw new GnapError('config', 'access is required');
     const clientNonce = randomBytes(24).toString('base64url');
+    // A push finish names its own pending grant, so finishing it opens that one entry and no other.
+    const pushToken = this.#pushTokens && this.config.finishMethod === 'push' ? randomBytes(32).toString('base64url') : undefined;
     const body: Record<string, unknown> = {
       access_token: { access },
       client: this.#clientMember(),
@@ -282,7 +298,7 @@ export class GnapClient {
         start: this.config.interactionStart,
         finish: {
           method: this.config.finishMethod,
-          uri: this.config.finishUri,
+          uri: pushToken ? withQuery(this.config.finishUri, PUSH_FINISH_PARAM, pushToken) : this.config.finishUri,
           nonce: clientNonce,
         },
       };
@@ -297,7 +313,7 @@ export class GnapClient {
     const answer = await this.#signedJson('POST', this.config.grantEndpoint, { body });
     this.#rememberInstance(answer);
     if (answer && typeof answer === 'object' && 'interact' in answer && answer.interact) {
-      return { redirectUrl: this.#redirect(answer), pending: this.#rememberPending(answer, clientNonce, options) };
+      return { redirectUrl: this.#redirect(answer), pending: this.#rememberPending(answer, clientNonce, options, pushToken) };
     }
     if (this.#hasToken(answer)) {
       const grant = await this.#grantFrom(answer, {});
@@ -334,14 +350,25 @@ export class GnapClient {
 
   /**
    * Completes a push finish. The authorization server posts `{ hash, interact_ref }` to `finishUri`;
-   * there is no browser cookie, and the hash is what authenticates the call.
+   * there is no browser cookie, and the hash is what authenticates the call. With `pushFinishToken`,
+   * pass the request's `url` (a path and query is enough): its token names the one pending grant to
+   * check. Without it every pending grant is checked against the hash.
    */
-  async finishPush(body: unknown): Promise<FinishedGrant> {
+  async finishPush(body: unknown, options: { url?: string | URL } = {}): Promise<FinishedGrant> {
     if (!body || typeof body !== 'object') throw new GnapError('validation', 'a push finish is a JSON object');
     const doc = body as { hash?: unknown; interact_ref?: unknown; error?: unknown };
     if (typeof doc.hash !== 'string' || typeof doc.interact_ref !== 'string') {
       if (typeof doc.error === 'string') throw new GnapError('protocol', doc.error, { gnapError: doc.error });
       throw new GnapError('validation', 'a push finish needs hash and interact_ref');
+    }
+    const token = this.#pushTokens && options.url !== undefined
+      ? new URL(String(options.url), 'http://finish.invalid').searchParams.get(PUSH_FINISH_PARAM)
+      : null;
+    if (token !== null && this.#pushTokens) {
+      const id = this.#pushTokens.get(token)?.value;
+      const pending = this.#match(doc.hash, doc.interact_ref, id ? [id] : [], 'the interaction hash matches no grant in progress');
+      this.#pushTokens.delete(token);
+      return this.#finish(pending, doc.interact_ref, doc.hash);
     }
     const pending = this.#match(doc.hash, doc.interact_ref);
     return this.#finish(pending, doc.interact_ref, doc.hash);
@@ -444,11 +471,14 @@ export class GnapClient {
    * Forgets what this client holds for a person or a provider session: the rotations it kept, so an
    * old grant of theirs is not handed a new token, and any rotation still in flight for them is not
    * kept either. {@link SignalsReceiver} calls this on every ending event when it is given the client.
-   * A provider session names only that session; otherwise the person is matched by subject, then email.
+   * Only a CAEP session-revoked (`eventType`) is narrowed to the provider session it names; any other
+   * event, or no `eventType`, matches the person by subject and email, and a provider session only
+   * when the subject names nobody else.
    */
-  forget(subject: SubjectRef): void {
+  forget(subject: SubjectRef, eventType?: string): void {
     const seq = ++this.#forgetSeq;
-    const refs = subject.idpSession
+    const narrowed = !!subject.idpSession && (eventType === EVENT.sessionRevoked || (!subject.person && !subject.email));
+    const refs = narrowed
       ? this.#refsOf({ idpSession: subject.idpSession })
       : this.#refsOf({ person: subject.person, email: subject.email });
     for (const ref of refs) {
@@ -602,7 +632,7 @@ export class GnapClient {
     return redirect;
   }
 
-  #rememberPending(answer: object, clientNonce: string, options: GrantRequestOptions): PendingGrant {
+  #rememberPending(answer: object, clientNonce: string, options: GrantRequestOptions, pushToken?: string): PendingGrant {
     const interact = (answer as { interact?: { finish?: unknown } }).interact;
     if (typeof interact?.finish !== 'string' || !interact.finish) {
       throw new GnapError('protocol', 'the grant response has no interaction finish nonce');
@@ -625,12 +655,13 @@ export class GnapClient {
     };
     this.#sweep();
     this.#pending.set(pending.id, pending);
+    if (pushToken) this.#pushTokens?.set(pushToken, pending.id, pending.createdAt + this.config.transactionTtlSec * 1000);
     const { clientNonce: _kept, ...shown } = pending;
     redactTokens(shown.continue, 'Continuation');
     return redactTokens(shown, 'PendingGrant');
   }
 
-  #match(hash: string, interactRef: string, allowedIds?: readonly string[]): StoredPending {
+  #match(hash: string, interactRef: string, allowedIds?: readonly string[], refused?: string): StoredPending {
     if (this.#used.has(this.#usedSlot(hash))) throw new GnapError('validation', 'this interaction finish was already used');
     // With allowedIds only those slots are opened; a push finish has no browser, so every one is.
     const candidates = allowedIds
@@ -645,9 +676,9 @@ export class GnapClient {
       }
       return pending;
     }
-    throw new GnapError('validation', allowedIds
+    throw new GnapError('validation', refused ?? (allowedIds
       ? 'this finish is not a sign-in this browser started'
-      : 'the interaction hash matches no grant in progress');
+      : 'the interaction hash matches no grant in progress'));
   }
 
   #usedSlot(hash: string): string {

@@ -2,7 +2,8 @@
 // A Shared Signals event names the provider's view — a person by their subject, a session by the
 // provider's session id (the ID token `sid`) — and this index turns that into local sessions to end.
 
-import { openEntryResult, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
+import { EndHeap, openEntryResult, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
+import { GnapError } from '../errors.ts';
 
 /** What one of the application's sessions is known by. */
 export interface TrackedSession {
@@ -36,7 +37,22 @@ export interface MemorySessionIndexOptions {
   max?: number;
   /** The key the index seals and names its rows with. Default: a random key in this process's memory. */
   cacheKeyProvider?: CacheKeyProvider;
+  /**
+   * Another index whose rows this one reads and writes, each with its own key provider: several
+   * receivers in one process, or a test of two processes during a key rotation. Every provider must
+   * have the same `indexKey`.
+   */
+  sharedWith?: MemorySessionIndex;
+  /** The clock. Tests move it. */
+  now?: () => number;
 }
+
+/**
+ * Told the local session id of a row the size bound had to drop while it was live, so the session can
+ * be ended too: an index row is how an event finds a session, and a live session it no longer names
+ * could not be ended by any event. `undefined` when the row could not be opened here.
+ */
+export type SessionEvictedListener = (localId: string | undefined) => void;
 
 interface Row {
   envelope: CacheEnvelope;
@@ -46,27 +62,46 @@ interface Row {
   idpSession?: string;
 }
 
+/** What several indexes over the same rows share. */
+interface Store {
+  rows: Map<string, Row>;
+  byPerson: Map<string, Set<string>>;
+  byEmail: Map<string, Set<string>>;
+  byIdpSession: Map<string, Set<string>>;
+  /** Rows with an expiry, by when they end: the bound drops these first. */
+  ends: EndHeap;
+  listeners: Set<SessionEvictedListener>;
+}
+
 const NAMESPACE = 'ssf-session-index';
 
 /**
- * One process's memory, bounded: the oldest sessions go first. No row is keyed by what
- * it names: the local session id, the subject, the email and the provider session are each an
+ * One process's memory, bounded: rows that have ended go first, then the oldest. No row is keyed by
+ * what it names: the local session id, the subject, the email and the provider session are each an
  * HMAC-SHA-256 slot, and the local session id a row hands back is sealed (AES-256-GCM) under the
  * index's key. A lookup reads only the rows its slot names.
+ *
+ * A lookup that reaches a row it cannot open — sealed under a key id this process does not hold, or a
+ * key provider that fails — throws a `cache_key_unavailable` {@link GnapError} rather than answering
+ * fewer sessions: the receiver then leaves the event unacknowledged, and it is delivered again.
  */
 export class MemorySessionIndex implements SessionIndex {
-  readonly #rows = new Map<string, Row>();
-  readonly #byPerson = new Map<string, Set<string>>();
-  readonly #byEmail = new Map<string, Set<string>>();
-  readonly #byIdpSession = new Map<string, Set<string>>();
+  readonly #store: Store;
   readonly #max: number;
   readonly #key: CacheKeyProvider;
+  readonly #now: () => number;
 
   /** The key is this index's: every receiver given this one index reads every row, whichever wrote it. */
   constructor(options: number | MemorySessionIndexOptions = {}) {
     const resolved = typeof options === 'number' ? { max: options } : options;
-    this.#max = resolved.max ?? 100_000;
-    this.#key = resolved.cacheKeyProvider ?? new RandomCacheKeyProvider();
+    const shared = resolved.sharedWith;
+    this.#max = resolved.max ?? (shared ? shared.#max : 100_000);
+    this.#key = resolved.cacheKeyProvider ?? (shared ? shared.#key : new RandomCacheKeyProvider());
+    this.#now = resolved.now ?? Date.now;
+    this.#store = shared ? shared.#store : {
+      rows: new Map(), byPerson: new Map(), byEmail: new Map(), byIdpSession: new Map(),
+      ends: new EndHeap(), listeners: new Set(),
+    };
     const text = 'MemorySessionIndex [redacted]';
     Object.defineProperty(this, 'toString', { value: () => text, enumerable: false });
     Object.defineProperty(this, 'toJSON', { value: () => text, enumerable: false });
@@ -75,7 +110,18 @@ export class MemorySessionIndex implements SessionIndex {
 
   /** How many sessions are held. */
   get size(): number {
-    return this.#rows.size;
+    return this.#store.rows.size;
+  }
+
+  /**
+   * Calls `listener` with the local session id of every live row the size bound drops. Answers a
+   * function that stops it. {@link SignalsReceiver} ends that session through `onEndSessions`.
+   */
+  onEvict(listener: SessionEvictedListener): () => void {
+    this.#store.listeners.add(listener);
+    return () => {
+      this.#store.listeners.delete(listener);
+    };
   }
 
   #slot(kind: string, value: string): string {
@@ -98,24 +144,60 @@ export class MemorySessionIndex implements SessionIndex {
   }
 
   #drop(slot: string): void {
-    const row = this.#rows.get(slot);
+    const store = this.#store;
+    const row = store.rows.get(slot);
     if (!row) return;
-    this.#rows.delete(slot);
-    this.#unlink(this.#byPerson, row.person, slot);
-    this.#unlink(this.#byEmail, row.email, slot);
-    this.#unlink(this.#byIdpSession, row.idpSession, slot);
+    store.rows.delete(slot);
+    this.#unlink(store.byPerson, row.person, slot);
+    this.#unlink(store.byEmail, row.email, slot);
+    this.#unlink(store.byIdpSession, row.idpSession, slot);
+  }
+
+  /**
+   * The bound, at the insert. Rows past their expiry go first, found by the end-time heap from the
+   * plaintext expiry alone; nothing is opened to choose. Only when no row has ended does the oldest
+   * live row go, and then its session is named to the eviction listeners so it is ended too.
+   */
+  #makeRoom(): void {
+    const store = this.#store;
+    const now = this.#now();
+    while (store.rows.size >= this.#max) {
+      const top = store.ends.peek();
+      if (!top || top.at > now) break;
+      store.ends.pop();
+      const row = store.rows.get(top.slot);
+      if (row && row.expiresAt !== undefined && row.expiresAt <= now) this.#drop(top.slot);
+    }
+    while (store.rows.size >= this.#max) {
+      const oldest = store.rows.keys().next().value;
+      if (oldest === undefined) break;
+      const row = store.rows.get(oldest)!;
+      let localId: string | undefined;
+      // Opened only to name the session to a listener, after it was chosen: never to choose.
+      if (store.listeners.size) {
+        try {
+          const opened = openEntryResult(this.#key, NAMESPACE, oldest, row.envelope);
+          if (opened.kind === 'ok') localId = opened.plain.toString('utf8');
+        } catch {
+          localId = undefined;
+        }
+      }
+      this.#drop(oldest);
+      for (const listener of [...store.listeners]) {
+        try {
+          listener(localId);
+        } catch {
+          // A listener's failure is its own; the bound still holds.
+        }
+      }
+    }
   }
 
   add(session: TrackedSession): void {
+    const store = this.#store;
     const slot = this.#slot('local', session.localId);
     this.#drop(slot);
-    // The bound, at the insert: the oldest rows go, by insertion order, one step each. Nothing is
-    // opened or scanned; an expired row is dropped when a lookup reaches it.
-    while (this.#rows.size >= this.#max) {
-      const oldest = this.#rows.keys().next().value;
-      if (oldest === undefined) break;
-      this.#drop(oldest);
-    }
+    this.#makeRoom();
     const email = session.email?.toLowerCase();
     const row: Row = {
       envelope: sealEntry(this.#key, NAMESPACE, slot, Buffer.from(session.localId, 'utf8')),
@@ -124,10 +206,14 @@ export class MemorySessionIndex implements SessionIndex {
       ...(email ? { email: this.#slot('email', email) } : {}),
       ...(session.idpSession ? { idpSession: this.#slot('sid', session.idpSession) } : {}),
     };
-    this.#rows.set(slot, row);
-    this.#link(this.#byPerson, row.person, slot);
-    this.#link(this.#byEmail, row.email, slot);
-    this.#link(this.#byIdpSession, row.idpSession, slot);
+    store.rows.set(slot, row);
+    this.#link(store.byPerson, row.person, slot);
+    this.#link(store.byEmail, row.email, slot);
+    this.#link(store.byIdpSession, row.idpSession, slot);
+    if (row.expiresAt !== undefined) store.ends.push(row.expiresAt, slot);
+    if (store.ends.length > 2 * store.rows.size + 64) {
+      store.ends.rebuild([...store.rows].map(([one, kept]) => ({ at: kept.expiresAt ?? Infinity, slot: one })));
+    }
   }
 
   remove(localId: string): void {
@@ -135,34 +221,38 @@ export class MemorySessionIndex implements SessionIndex {
   }
 
   #find(map: Map<string, Set<string>>, key: string): string[] {
-    const now = Date.now();
+    const now = this.#now();
     const out: string[] = [];
+    let unreadable = false;
     for (const slot of [...(map.get(key) ?? [])]) {
-      const row = this.#rows.get(slot);
+      const row = this.#store.rows.get(slot);
       if (!row || (row.expiresAt !== undefined && row.expiresAt <= now)) {
         this.#drop(slot);
         continue;
       }
+      // A provider error throws (cache_key_unavailable) and drops nothing.
       const opened = openEntryResult(this.#key, NAMESPACE, slot, row.envelope);
-      // Only a row that does not authenticate is dropped; an unknown key id is a miss for this
-      // lookup, and the row stays. A provider error throws (cache_key_unavailable) and drops nothing.
+      // Only a row that does not authenticate is dropped. An unknown key id keeps the row (another
+      // process may hold that key, during a rotation), and the lookup reports that it could not read it.
       if (opened.kind === 'invalid') this.#drop(slot);
+      if (opened.kind === 'unknown-kid') unreadable = true;
       if (opened.kind !== 'ok') continue;
       out.push(opened.plain.toString('utf8'));
     }
+    if (unreadable) throw new GnapError('cache_key_unavailable', 'a session index row is sealed under a key this process does not hold');
     return out;
   }
 
   byPerson(person: string): string[] {
-    return this.#find(this.#byPerson, this.#slot('person', person));
+    return this.#find(this.#store.byPerson, this.#slot('person', person));
   }
 
   byEmail(email: string): string[] {
-    return this.#find(this.#byEmail, this.#slot('email', email.toLowerCase()));
+    return this.#find(this.#store.byEmail, this.#slot('email', email.toLowerCase()));
   }
 
   byIdpSession(idpSession: string): string[] {
-    return this.#find(this.#byIdpSession, this.#slot('sid', idpSession));
+    return this.#find(this.#store.byIdpSession, this.#slot('sid', idpSession));
   }
 }
 

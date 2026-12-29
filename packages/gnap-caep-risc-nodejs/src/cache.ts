@@ -192,14 +192,25 @@ export type OpenResult =
   | { kind: 'invalid' }
   | { kind: 'unknown-kid' };
 
+/**
+ * Decodes base64url only when it is exactly what an encoder writes: the URL-safe alphabet, no padding,
+ * and re-encoding gives the same text. Node's decoder skips anything else, so two spellings of one
+ * envelope would otherwise both open; anything that is not canonical is a malformed envelope.
+ */
+export function strictBase64url(text: string): Buffer | undefined {
+  if (!/^[A-Za-z0-9_-]*$/.test(text)) return undefined;
+  const bytes = Buffer.from(text, 'base64url');
+  return bytes.toString('base64url') === text ? bytes : undefined;
+}
+
 /** Opens an entry and says why when it does not open. */
 export function openEntryResult(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown): OpenResult {
   if (!envelope || typeof envelope !== 'object') return { kind: 'invalid' };
   const env = envelope as Partial<CacheEnvelope>;
   if (env.v !== 1 || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return { kind: 'invalid' };
-  const nonce = Buffer.from(env.nonce, 'base64url');
-  const ct = Buffer.from(env.ct, 'base64url');
-  if (nonce.length !== 12 || ct.length < 16) return { kind: 'invalid' };
+  const nonce = strictBase64url(env.nonce);
+  const ct = strictBase64url(env.ct);
+  if (!nonce || !ct || nonce.length !== 12 || ct.length < 16) return { kind: 'invalid' };
   const key = fromProvider(() => provider.byId(env.kid!));
   if (!key) return { kind: 'unknown-kid' };
   try {
@@ -230,6 +241,14 @@ export interface CacheLifetimes {
 export interface TokenCacheOptions extends CacheLifetimes {
   /** The key the caches seal entries with. Default: a random key made for this client, held in memory only. */
   cacheKeyProvider?: CacheKeyProvider;
+  /**
+   * Off by default. With `finishMethod: 'push'`, each grant's finish URI carries a random token in a
+   * `gnap_finish` query parameter, and {@link GnapClient.finishPush} given the request's URL opens only
+   * the pending grant it names. The finish URI then differs per grant, so an authorization server that
+   * matches a registered finish URI exactly (iya-sts in product mode does) refuses it: turn it on only
+   * where the server accepts the query parameter.
+   */
+  pushFinishToken?: boolean;
 }
 
 export const DEFAULT_IDLE_TIMEOUT = 24 * 60 * 60 * 1000;
@@ -237,8 +256,66 @@ export const DEFAULT_ABSOLUTE_LIFETIME = 30 * 24 * 60 * 60 * 1000;
 /** `lastUsedAt` is written back at most this often, so reads stay cheap. */
 const TOUCH_EVERY = 60_000;
 
+/**
+ * A min-heap of (time, slot), for finding what has ended without opening or scanning anything. It is
+ * lazy: an entry whose slot was rewritten, touched or deleted stays until it reaches the top, and the
+ * caller checks it against the live metadata then. It is rebuilt once it holds more than twice the
+ * live entries, so it stays bounded.
+ */
+export class EndHeap {
+  #items: Array<{ at: number; slot: string }> = [];
+
+  get length(): number {
+    return this.#items.length;
+  }
+
+  push(at: number, slot: string): void {
+    const items = this.#items;
+    items.push({ at, slot });
+    let i = items.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (items[parent]!.at <= items[i]!.at) break;
+      [items[parent], items[i]] = [items[i]!, items[parent]!];
+      i = parent;
+    }
+  }
+
+  peek(): { at: number; slot: string } | undefined {
+    return this.#items[0];
+  }
+
+  pop(): { at: number; slot: string } | undefined {
+    const items = this.#items;
+    const top = items[0];
+    const last = items.pop();
+    if (!top || !last || !items.length) return top;
+    items[0] = last;
+    let i = 0;
+    for (;;) {
+      const left = 2 * i + 1;
+      const right = left + 1;
+      let least = i;
+      if (left < items.length && items[left]!.at < items[least]!.at) least = left;
+      if (right < items.length && items[right]!.at < items[least]!.at) least = right;
+      if (least === i) break;
+      [items[least], items[i]] = [items[i]!, items[least]!];
+      i = least;
+    }
+    return top;
+  }
+
+  /** Starts again from `live`, when the stale entries outnumber the live ones. */
+  rebuild(live: Iterable<{ at: number; slot: string }>): void {
+    this.#items = [];
+    for (const one of live) if (Number.isFinite(one.at)) this.push(one.at, one.slot);
+  }
+}
+
 /** The random key of each backing map that was given no provider: the key is the store's. */
 const BACKING_KEYS = new WeakMap<Map<string, StoredEntry>, RandomCacheKeyProvider>();
+/** The end-time heap of each backing map, shared like the map. */
+const BACKING_HEAPS = new WeakMap<Map<string, StoredEntry>, EndHeap>();
 
 /** A version as {@link SealedMemoryCache.get} hands it out: the generation and the count within it. */
 export type CacheVersion = string;
@@ -290,9 +367,16 @@ export class SealedMemoryCache<T> {
   readonly #idle: number;
   readonly #absolute: number;
   readonly #now: () => number;
+  readonly #heap: EndHeap;
 
   constructor(options: SealedCacheOptions) {
     this.#map = options.backing ?? new Map();
+    let heap = BACKING_HEAPS.get(this.#map);
+    if (!heap) {
+      heap = new EndHeap();
+      BACKING_HEAPS.set(this.#map, heap);
+    }
+    this.#heap = heap;
     let provider = options.cacheKeyProvider;
     if (!provider) {
       provider = BACKING_KEYS.get(this.#map);
@@ -321,10 +405,15 @@ export class SealedMemoryCache<T> {
   }
 
   #ended(entry: StoredEntry, now: number): boolean {
-    if (entry.expiresAt !== undefined && entry.expiresAt <= now) return true;
-    if (this.#absolute > 0 && now - entry.createdAt >= this.#absolute) return true;
-    if (this.#idle > 0 && now - entry.lastUsedAt >= this.#idle) return true;
-    return false;
+    return this.#endsAt(entry) <= now;
+  }
+
+  /** When the entry ends, from its metadata alone: its own expiry, the absolute lifetime, the idle timeout. */
+  #endsAt(entry: StoredEntry): number {
+    let at = entry.expiresAt ?? Infinity;
+    if (this.#absolute > 0) at = Math.min(at, entry.createdAt + this.#absolute);
+    if (this.#idle > 0) at = Math.min(at, entry.lastUsedAt + this.#idle);
+    return at;
   }
 
   /** The value, or why there is none: `bad` may be deleted, `miss` (unknown key id) is kept. A provider error throws. */
@@ -370,14 +459,6 @@ export class SealedMemoryCache<T> {
     return read && { value: read.value, version: read.version };
   }
 
-  /** The value for `id`, removed in the same step. */
-  take(id: string): T | undefined {
-    const slot = this.slot(id);
-    const read = this.#readSlot(slot);
-    this.#map.delete(slot);
-    return read?.value;
-  }
-
   has(id: string): boolean {
     return this.get(id) !== undefined;
   }
@@ -401,14 +482,31 @@ export class SealedMemoryCache<T> {
       ...(tags?.length ? { tags } : {}),
     };
     this.#map.set(slot, entry);
+    const endsAt = this.#endsAt(entry);
+    if (Number.isFinite(endsAt)) this.#heap.push(endsAt, slot);
+    if (this.#heap.length > 2 * this.#map.size + 64) {
+      this.#heap.rebuild([...this.#map].map(([one, stored]) => ({ at: this.#endsAt(stored), slot: one })));
+    }
     return versionOf(entry);
   }
 
   /**
-   * The size bound, at the insert: the oldest entries go first, by the map's insertion order. One
-   * step per eviction; nothing is opened, and nothing else is scanned.
+   * The size bound, at the insert. What has already ended goes first, found by the end-time heap from
+   * the metadata; only then the oldest live entries, by the map's insertion order. Nothing is opened.
    */
   #makeRoom(): void {
+    const now = this.#now();
+    while (this.#map.size >= this.#max) {
+      const top = this.#heap.peek();
+      if (!top || top.at > now) break;
+      this.#heap.pop();
+      const entry = this.#map.get(top.slot);
+      if (!entry) continue;
+      const endsAt = this.#endsAt(entry);
+      if (endsAt <= now) this.#map.delete(top.slot);
+      // Touched or rewritten since: its heap entry moves to the time it ends now.
+      else if (endsAt !== top.at) this.#heap.push(endsAt, top.slot);
+    }
     while (this.#map.size >= this.#max) {
       const oldest = this.#map.keys().next().value;
       if (oldest === undefined) break;
@@ -474,19 +572,6 @@ export class SealedMemoryCache<T> {
       const read = this.#readSlot(slot);
       if (read) yield { value: read.value, createdAt: read.entry.createdAt };
     }
-  }
-
-  /** Deletes every entry `drop` picks. */
-  deleteWhere(drop: (value: T, createdAt: number) => boolean): number {
-    let count = 0;
-    for (const slot of [...this.#map.keys()]) {
-      const read = this.#readSlot(slot);
-      if (read && drop(read.value, read.entry.createdAt)) {
-        this.#map.delete(slot);
-        count += 1;
-      }
-    }
-    return count;
   }
 }
 

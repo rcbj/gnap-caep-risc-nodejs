@@ -3,11 +3,11 @@
 // given the method, the URL and the body so a signature can cover the Content-Digest.
 
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, MemorySessionIndex, RandomCacheKeyProvider, SignalsReceiver, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
+import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, MemorySessionIndex, RandomCacheKeyProvider, SESSION_INDEX_EVICTED, SignalsReceiver, StaticCacheKeyProvider, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -243,7 +243,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
   after(async () => { await stub.close(); });
   const quiet = { info() {}, warn() {}, error() {} };
 
-  function pair(index: MemorySessionIndex, forgotten: unknown[] = [], endOn?: readonly string[]) {
+  function pair(index: MemorySessionIndex, forgotten: Array<[unknown, unknown]> = [], endOn?: readonly string[]) {
     const ended: string[][] = [];
     // No key given: the shared index's own key serves both receivers.
     const make = () => new SignalsReceiver({
@@ -251,7 +251,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
       headers: () => ({ authorization: 'GNAP app-token' }),
       onEndSessions: (ids) => { ended.push([...ids].sort()); },
       sessionIndex: index,
-      client: { forget: (subject) => { forgotten.push(subject); } },
+      client: { forget: (subject, type) => { forgotten.push([subject, type]); } },
       ...(endOn ? { endOn } : {}),
       pollIntervalMs: 60_000,
       log: quiet,
@@ -267,6 +267,15 @@ describe('the receiver ends exactly the sessions an event names, through a share
       format: 'complex', user: { ...alice, iss: url }, session: { format: 'opaque', id: 'IDP-A1' },
     }), ['L-a1']],
     ['session-revoked naming only the person', EVENT.sessionRevoked, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['account-disabled whose complex subject also names a session', EVENT.accountDisabled, (url) => ({
+      format: 'complex', user: { ...alice, iss: url }, session: { format: 'opaque', id: 'IDP-A1' },
+    }), ['L-a1', 'L-a2']],
+    ['credential-compromise whose complex subject also names a session', EVENT.credentialCompromise, (url) => ({
+      format: 'complex', user: { ...alice, iss: url }, session: { format: 'opaque', id: 'IDP-A1' },
+    }), ['L-a1', 'L-a2']],
+    ['RISC sessions-revoked whose complex subject also names a session', EVENT.sessionsRevoked, (url) => ({
+      format: 'complex', user: { ...alice, iss: url }, session: { format: 'opaque', id: 'IDP-A1' },
+    }), ['L-a1', 'L-a2']],
     ['credential-change, opted in', EVENT.credentialChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2'], wider],
     ['token-claims-change, opted in', EVENT.tokenClaimsChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2'], wider],
     ['RISC sessions-revoked', EVENT.sessionsRevoked, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
@@ -282,7 +291,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
   for (const [name, type, subject, expected, endOn] of cases) {
     it(`${name} ends ${expected.join(' and ') || 'nothing'}, and nothing else`, async () => {
       const index = new MemorySessionIndex();
-      const forgotten: unknown[] = [];
+      const forgotten: Array<[unknown, unknown]> = [];
       const { tracking, polling, ended } = pair(index, forgotten, endOn);
       await tracking.track(session('L-a1', 'alice', 'IDP-A1'));
       await tracking.track(session('L-a2', 'alice', 'IDP-A2'));
@@ -297,8 +306,107 @@ describe('the receiver ends exactly the sessions an event names, through a share
       assert.deepEqual(index.byPerson('urn:uuid:bob'), ['L-b1'], 'bob\'s session is untouched');
       assert.equal(index.size, 3 - expected.length, 'exactly the ended sessions left the shared index');
       assert.equal(forgotten.length, expected.length ? 1 : 0, 'the client is told to forget the subject of an ending event only');
+      if (forgotten.length) {
+        const [told, toldType] = forgotten[0]!;
+        assert.equal(toldType, type);
+        if (type !== EVENT.sessionRevoked) assert.equal((told as { idpSession?: string }).idpSession, undefined, 'only a session-revoked is narrowed to a session');
+      }
     });
   }
+
+  it('leaves a SET it could not apply unacknowledged: the process without the key does not ack, the one with it does', async () => {
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const indexKey = randomBytes(32);
+    const indexA = new MemorySessionIndex({ cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', indexKey) });
+    const indexB = new MemorySessionIndex({ sharedWith: indexA, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+    const endedA: string[][] = [];
+    const endedB: string[][] = [];
+    const make = (index: MemorySessionIndex, ended: string[][]) => new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: index,
+      onEndSessions: (ids) => { ended.push([...ids]); }, pollIntervalMs: 60_000, log: quiet,
+    });
+    const a = make(indexA, endedA);
+    const b = make(indexB, endedB);
+    await a.track(session('L-k2', 'alice', 'IDP-K2'));
+    await b.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { ...alice, iss: stub.url });
+    await b.pollOnce();
+    await b.pollOnce();
+    b.stop();
+    assert.deepEqual(endedB, []);
+    assert.ok(!stub.acked.includes(jti), 'not acknowledged by the process that could not read the row');
+    assert.ok(!(jti in stub.errs), 'and not refused either, which would drop it');
+    assert.ok(stub.queue.has(jti), 'so it is delivered again');
+    assert.equal(indexA.size, 1, 'and the row is kept');
+    await a.start();
+    await a.pollOnce();
+    await a.pollOnce();
+    a.stop();
+    assert.deepEqual(endedA, [['L-k2']]);
+    assert.ok(stub.acked.includes(jti));
+    assert.equal(indexA.size, 0);
+  });
+
+  it('leaves a SET unacknowledged when a store call fails, and acknowledges a redelivery of a handled one without acting twice', async () => {
+    let failing = true;
+    const rows = new MemorySessionIndex();
+    const flaky = {
+      add: (one: Parameters<MemorySessionIndex['add']>[0]) => rows.add(one),
+      remove: (id: string) => {
+        if (failing) throw new Error('store down');
+        rows.remove(id);
+      },
+      byPerson: (p: string) => rows.byPerson(p),
+      byEmail: (e: string) => rows.byEmail(e),
+      byIdpSession: (i: string) => rows.byIdpSession(i),
+    };
+    const ended: string[][] = [];
+    const seen: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: flaky,
+      cacheKeyProvider: new RandomCacheKeyProvider(),
+      onEndSessions: (ids) => { ended.push([...ids]); }, pollIntervalMs: 60_000, log: quiet,
+    });
+    receiver.on('*', (event) => { seen.push(event.jti); });
+    await receiver.track(session('L-s', 'sam', 'IDP-S'));
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountPurged, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:sam' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs) && stub.queue.has(jti), 'a failed removal is not acknowledged');
+    failing = false;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(stub.acked.includes(jti));
+    const token = jws({
+      iss: stub.url, aud: 'my-app', jti, iat: Math.floor(Date.now() / 1000),
+      sub_id: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:sam' }, events: { [EVENT.accountPurged]: { event_timestamp: 1 } },
+    });
+    const handledOnce = seen.filter((one) => one === jti).length;
+    stub.queue.set(jti, token);
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.equal(seen.filter((one) => one === jti).length, handledOnce, 'a redelivered SET is not handled again');
+    assert.equal(stub.acked.filter((one) => one === jti).length, 2, 'and is acknowledged again');
+    assert.equal(stub.queue.has(jti), false);
+  });
+
+  it('ends a session whose live row the index had to drop at its size bound', async () => {
+    const index = new MemorySessionIndex({ max: 2 });
+    const ended: Array<{ ids: string[]; type: string }> = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, sessionIndex: index, log: quiet,
+      onEndSessions: (ids, event) => { ended.push({ ids: [...ids], type: event.type }); },
+    });
+    await receiver.track(session('L1', 'one', 'IDP-1'));
+    await receiver.track(session('L2', 'two', 'IDP-2'));
+    assert.deepEqual(ended, []);
+    await receiver.track(session('L3', 'three', 'IDP-3'));
+    assert.deepEqual(ended, [{ ids: ['L1'], type: SESSION_INDEX_EVICTED }]);
+    assert.equal(index.size, 2);
+  });
 
   it('names no response body in an error, only the status and the error code', async () => {
     const receiver = new SignalsReceiver({
@@ -326,7 +434,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
 
   it('an event that does not end sessions leaves every one, and tells the client nothing', async () => {
     const index = new MemorySessionIndex();
-    const forgotten: unknown[] = [];
+    const forgotten: Array<[unknown, unknown]> = [];
     const { tracking, polling, ended } = pair(index, forgotten);
     await tracking.track(session('L-a1', 'alice', 'IDP-A1'));
     await polling.start();

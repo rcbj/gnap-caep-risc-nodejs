@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { inspect } from 'node:util';
 import { after, before, describe, it } from 'node:test';
 import {
-  cacheAad, GnapClient, GnapError, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
+  cacheAad, EVENT, GnapClient, GnapError, PUSH_FINISH_PARAM, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
   sealEntry, slotKey, StaticCacheKeyProvider, type CacheKeyProvider, type Grant, type SessionIndex, type TrackedSession,
 } from '../src/index.ts';
 import { SealedMemoryCache, type StoredEntry } from '../src/cache.ts';
@@ -323,19 +323,61 @@ describe('token cache: the sealed memory store', () => {
     assert.equal(two.get('k')?.value, 50);
   });
 
-  it('keeps its bound at the insert: expired first, then the oldest', () => {
+  it('keeps its bound at the insert: what has ended first, even when it is not the oldest, then the oldest', () => {
     let now = 0;
-    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 3, now: () => now });
-    cache.set('a', 'A', 5);
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 3, idleTimeout: 0, absoluteLifetime: 0, now: () => now });
     cache.set('b', 'B');
+    cache.set('a', 'A', 5);
     cache.set('c', 'C');
     now = 10;
     cache.set('d', 'D');
     assert.equal(cache.size, 3);
-    assert.equal(cache.get('a'), undefined);
+    assert.equal(cache.get('b')?.value, 'B', 'the oldest is live, and stays');
+    assert.equal(cache.get('a'), undefined, 'the expired one went');
     cache.set('e', 'E');
-    assert.equal(cache.get('b'), undefined, 'the oldest');
+    assert.equal(cache.get('b'), undefined, 'then the oldest');
     assert.equal(cache.get('e')?.value, 'E');
+    // The idle timeout is metadata too: an entry left unread ends before an older one that was read.
+    let clock = 0;
+    const idle = new SealedMemoryCache<string>({ namespace: 't', max: 2, idleTimeout: 200_000, absoluteLifetime: 0, now: () => clock });
+    idle.set('old', 'O');
+    clock = 100_000;
+    idle.set('unread', 'U');
+    clock = 150_000;
+    assert.equal(idle.get('old')?.value, 'O');
+    clock = 310_000;
+    idle.set('new', 'N');
+    assert.equal(idle.size, 2);
+    assert.equal(idle.get('old')?.value, 'O', 'read since, so still live');
+    assert.equal(idle.get('new')?.value, 'N');
+  });
+
+  it('opens only a canonical base64url envelope: padding, other alphabets and whitespace are malformed', () => {
+    const provider = new RandomCacheKeyProvider();
+    const env = sealEntry(provider, 'ns', 'slot', Buffer.from('value'));
+    assert.equal(openEntry(provider, 'ns', 'slot', env)?.toString(), 'value');
+    const respelled = [
+      { ...env, ct: `${env.ct}=` },
+      { ...env, ct: `${env.ct}==` },
+      { ...env, nonce: `${env.nonce}=` },
+      { ...env, ct: `${env.ct.slice(0, 4)} ${env.ct.slice(4)}` },
+      { ...env, ct: `${env.ct.slice(0, 4)}\n${env.ct.slice(4)}` },
+      { ...env, ct: Buffer.from(env.ct, 'base64url').toString('base64') + '=' },
+      { ...env, ct: `${env.ct}!` },
+    ];
+    for (const bad of respelled) {
+      assert.notEqual(bad.ct + bad.nonce, env.ct + env.nonce);
+      assert.equal(openEntry(provider, 'ns', 'slot', bad), undefined, JSON.stringify(bad));
+    }
+    // A stored entry spelled any other way is malformed, and deleted at the read.
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing, cacheKeyProvider: provider });
+    cache.set('x', 'v');
+    const slot = cache.slot('x');
+    const good = backing.get(slot)!;
+    backing.set(slot, { ...good, envelope: { ...good.envelope, ct: `${good.envelope.ct}=` } });
+    assert.equal(cache.get('x'), undefined);
+    assert.equal(backing.has(slot), false);
   });
 });
 
@@ -377,6 +419,45 @@ describe('token cache: the session index', () => {
     assert.equal(index.size, 2);
     assert.deepEqual(index.byPerson('alice'), []);
     assert.deepEqual(index.byPerson('bob'), ['a']);
+  });
+
+  it('at its bound drops a row past its expiry before a live one, even when the expired row is not the oldest', () => {
+    const index = new MemorySessionIndex({ max: 2 });
+    index.add(s('live-oldest', 'alice'));
+    index.add({ ...s('expired', 'bob'), expiresAt: new Date(Date.now() - 1) });
+    index.add(s('newest', 'carol'));
+    assert.equal(index.size, 2);
+    assert.deepEqual(index.byPerson('alice'), ['live-oldest'], 'the live row is kept');
+    assert.deepEqual(index.byPerson('carol'), ['newest']);
+  });
+
+  it('names a live row it had to drop at its bound to its eviction listeners, and only then opens it', () => {
+    const index = new MemorySessionIndex({ max: 2 });
+    const evicted: Array<string | undefined> = [];
+    const stop = index.onEvict((id) => { evicted.push(id); });
+    index.add(s('L1', 'alice'));
+    index.add(s('L2', 'bob'));
+    index.add(s('L3', 'carol'));
+    assert.deepEqual(evicted, ['L1']);
+    stop();
+    index.add(s('L4', 'dan'));
+    assert.deepEqual(evicted, ['L1']);
+  });
+
+  it('reports a row it cannot read rather than answering fewer sessions; the process with the key finds it', () => {
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const indexKey = randomBytes(32);
+    const a = new MemorySessionIndex({ cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', indexKey) });
+    const b = new MemorySessionIndex({ sharedWith: a, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+    b.add(s('under-k1', 'alice'));
+    a.add(s('under-k2', 'alice', 'idp-2'));
+    for (const lookup of [() => b.byPerson('alice'), () => b.byEmail('alice@example.com'), () => b.byIdpSession('idp-2')]) {
+      assert.throws(lookup, (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
+    }
+    assert.equal(a.size, 2, 'nothing was dropped');
+    assert.deepEqual(a.byPerson('alice').sort(), ['under-k1', 'under-k2']);
+    assert.deepEqual(b.byPerson('bob'), [], 'a lookup with no rows is no rows');
   });
 
   it('hands an application index HMAC slots, not subjects, emails or provider sessions', async () => {
@@ -500,6 +581,59 @@ describe('token cache: the client', { concurrency: 1 }, () => {
       }
       await assert.rejects(gnap.ensureFresh(expiring), /revoked/, 'and not afterwards either');
     }
+  });
+
+  it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const gnap = clientOf(stub);
+      const alice = await signIn(stub, gnap, `narrow-${round}`);
+      const account = gnap.ensureFresh({ ...alice, expiresAt: Date.now() + 1000 });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      gnap.forget({ person: `narrow-${round}`, idpSession: 'another-session' }, EVENT.accountDisabled);
+      await assert.rejects(account, /ended while/, 'an account event with a session in its subject still names the person');
+      const later = await signIn(stub, gnap, `narrow-${round}`);
+      const session = gnap.ensureFresh({ ...later, expiresAt: Date.now() + 1000 });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      gnap.forget({ person: `narrow-${round}`, idpSession: 'another-session' }, EVENT.sessionRevoked);
+      assert.ok((await session).accessToken, 'a session-revoked of another provider session leaves this one');
+    }
+  });
+
+  it('with pushFinishToken a push finish opens only the pending grant its URI names; without it the finish URI is as configured', async () => {
+    const real = new RandomCacheKeyProvider();
+    let opened = 0;
+    const counting = { current: () => real.current(), indexKey: () => real.indexKey(), byId: (kid: string) => { opened += 1; return real.byId(kid); } };
+    const push = GnapClient.create(GnapClient.resolve(stubConfig(stub, { finishMethod: 'push' }), process.cwd()), { cacheKeyProvider: counting, pushFinishToken: true });
+    const started = [];
+    for (let i = 0; i < 8; i += 1) {
+      const one = await push.requestGrant();
+      assert.ok('pending' in one);
+      started.push(one);
+    }
+    const target = started[5]!;
+    const uri = stub.finishUriFor(target.redirectUrl)!;
+    const sent = new URL(uri);
+    assert.equal(`${sent.origin}${sent.pathname}`, 'http://127.0.0.1:9/callback');
+    const token = sent.searchParams.get(PUSH_FINISH_PARAM)!;
+    assert.equal(Buffer.from(token, 'base64url').length, 32);
+    assert.notEqual(new URL(stub.finishUriFor(started[4]!.redirectUrl)!).searchParams.get(PUSH_FINISH_PARAM), token);
+    const body = Object.fromEntries(new URLSearchParams(stub.finishFor(target.redirectUrl, 'pushed')));
+    // Another grant's token with this grant's hash finishes nothing.
+    const otherUrl = `${sent.pathname}?${PUSH_FINISH_PARAM}=${new URL(stub.finishUriFor(started[2]!.redirectUrl)!).searchParams.get(PUSH_FINISH_PARAM)}`;
+    await assert.rejects(push.finishPush(body, { url: otherUrl }), /matches no grant/);
+    await assert.rejects(push.finishPush(body, { url: `${sent.pathname}?${PUSH_FINISH_PARAM}=nope` }), /matches no grant/);
+    opened = 0;
+    const done = await push.finishPush(body, { url: `${sent.pathname}${sent.search}` });
+    assert.equal(done.pendingId, target.pending.id);
+    assert.ok(opened <= 2, `a finish opened ${opened} entries`);
+    // Without the URL the hash is checked against every pending grant, as before.
+    const fallback = Object.fromEntries(new URLSearchParams(stub.finishFor(started[1]!.redirectUrl, 'scanned')));
+    assert.equal((await push.finishPush(fallback)).pendingId, started[1]!.pending.id);
+    // Off by default: the configured URI goes out as it is.
+    const plain = GnapClient.create(GnapClient.resolve(stubConfig(stub, { finishMethod: 'push' }), process.cwd()));
+    const one = await plain.requestGrant();
+    assert.ok('pending' in one);
+    assert.equal(stub.finishUriFor(one.redirectUrl), 'http://127.0.0.1:9/callback');
   });
 
   it('forget() drops a person\'s kept rotations, and one in flight is not kept; another person is untouched', async () => {

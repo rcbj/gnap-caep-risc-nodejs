@@ -69,6 +69,8 @@ export interface Stub {
   finishFor(redirectUrl: string, sub: string): string;
   /** The interaction nonce the client sent for the interaction `redirectUrl` started. */
   nonceFor(redirectUrl: string): string | undefined;
+  /** The finish URI the client sent for this interaction. */
+  finishUriFor(redirectUrl: string): string | undefined;
   /** Queues a SET about `sub`. */
   signal(sub: string, type?: string): string;
   /** Whether every queued SET has been acknowledged. */
@@ -80,6 +82,7 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
   let base = '';
   const counts = { grant: 0, clientOnly: 0, continue: 0, rotate: 0, jwks: 0, add: 0, remove: 0, poll: 0, created: 0, config: 0 };
   const nonces = new Map<string, string>();
+  const finishUris = new Map<string, string>();
   const subjects = new Set<string>();
   const directGrants: string[] = [];
   const ssfAuthorization: string[] = [];
@@ -137,6 +140,7 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
           }
           const n = String(++counts.grant);
           nonces.set(n, String(body.interact.finish.nonce));
+          finishUris.set(n, String(body.interact.finish.uri));
           return out(200, {
             interact: { redirect: `${base}/interact/${n}`, finish: 'server-nonce' },
             continue: { uri: `${base}/continue/${n}`, wait: 0, access_token: { value: `cont-${n}` } },
@@ -250,6 +254,9 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
     },
     nonceFor(redirectUrl: string): string | undefined {
       return nonces.get(new URL(redirectUrl).pathname.split('/').pop()!);
+    },
+    finishUriFor(redirectUrl: string): string | undefined {
+      return finishUris.get(new URL(redirectUrl).pathname.split('/').pop()!);
     },
     signal(sub: string, type = EVENT.sessionRevoked): string {
       const jti = randomUUID();
