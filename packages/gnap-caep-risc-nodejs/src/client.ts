@@ -7,6 +7,10 @@
 // refused. A `continue` or `manage` URI on another origin is refused before anything is sent there.
 
 import { randomBytes } from 'node:crypto';
+import {
+  RandomCacheKeyProvider, redactTokens, SealedMemoryCache, slotKey,
+  type CacheKeyProvider, type TokenCacheOptions,
+} from './cache.ts';
 import { discoverGrantServer, discoverOpenId, type GrantServerMetadata } from './discovery.ts';
 import { GnapError, type ErrorContinuation } from './errors.ts';
 import { hashEqual, interactionHash } from './hash.ts';
@@ -21,10 +25,22 @@ import {
 } from './pep.ts';
 import { personFrom, type Person } from './subject.ts';
 import type { Jwk } from './ssf/jws.ts';
+import type { SubjectRef } from './ssf/events.ts';
 
 const FRONT_CHANNEL = ['access_token', 'id_token', 'token', 'value', 'continue', 'refresh_token'];
 /** How many revoked continuation URIs {@link GnapClient.decideGrant} remembers. */
 const REVOKED_REMEMBERED = 10_000;
+/** How many people or provider sessions {@link GnapClient.forget} remembers, for rotations in flight. */
+const FORGOTTEN_REMEMBERED = 10_000;
+/** GNAP errors that say the management or continuation token just sent is no longer good. */
+const SPENT_HANDLE = ['invalid_rotation', 'invalid_continuation'];
+
+/** A grant whose `toString` and `util.inspect` show no token. JSON keeps them, for the application's own store. */
+function redactedGrant(grant: Grant): Grant {
+  if (grant.manage) redactTokens(grant.manage, 'Continuation');
+  if (grant.continue) redactTokens(grant.continue, 'Continuation');
+  return redactTokens(grant, 'Grant');
+}
 
 /** A continuation or management handle. The token is presented as `Authorization: GNAP`. */
 export interface Continuation {
@@ -124,32 +140,52 @@ export class GnapClient {
   #subIdFormats: string[];
   #assertionFormats: string[];
   #jwks: Jwk[] | undefined;
-  readonly #pending = new Map<string, PendingGrant>();
+  /** The key every cache of this client seals with; random and in memory unless the application gave one. */
+  readonly #cacheKey: CacheKeyProvider;
+  /** Pending grants, by id. Sealed: they carry continuation tokens. */
+  readonly #pending: SealedMemoryCache<PendingGrant>;
+  /** Interaction hashes already used, by their slot. */
   readonly #used = new Set<string>();
+  /** Continuation URIs this client revoked, by their slot, oldest first. */
   readonly #revoked: string[] = [];
+  readonly #revokedSet = new Set<string>();
+  /** People and provider sessions {@link GnapClient.forget} was told about, by slot, with the forget's sequence number. */
+  readonly #forgotten = new Map<string, number>();
+  #forgetSeq = 0;
   #pepReady: Promise<void> | undefined;
   #pepStartError: string | undefined;
   /** Rotations in flight, by management URI and token: concurrent callers share one. */
   readonly #rotating = new Map<string, Promise<Grant>>();
-  /** The rotation each recent management handle produced, so a caller holding the old grant gets the new one. */
-  readonly #rotated = new Map<string, Grant>();
+  /** The rotation each recent management handle produced, so a caller holding the old grant gets the new one. Sealed. */
+  readonly #rotated: SealedMemoryCache<Grant>;
   #jwksLoading: Promise<Jwk[]> | undefined;
 
-  private constructor(config: ResolvedConfig) {
+  private constructor(config: ResolvedConfig, cache: TokenCacheOptions = {}) {
     this.config = config;
+    this.#cacheKey = cache.cacheKeyProvider ?? new RandomCacheKeyProvider();
+    const lifetimes = {
+      cacheKeyProvider: this.#cacheKey,
+      ...(cache.idleTimeout !== undefined ? { idleTimeout: cache.idleTimeout } : {}),
+      ...(cache.absoluteLifetime !== undefined ? { absoluteLifetime: cache.absoluteLifetime } : {}),
+    };
+    this.#pending = new SealedMemoryCache<PendingGrant>({ namespace: 'gnap-pending', max: 1001, ...lifetimes });
+    this.#rotated = new SealedMemoryCache<Grant>({ namespace: 'gnap-rotated', max: 1000, ...lifetimes });
     this.#subIdFormats = [...config.subIdFormats];
     this.#assertionFormats = [...config.assertionFormats];
     this.#startPep();
   }
 
-  /** Loads `path` and the key it names. Does not discover. */
-  static fromFile(path: string): GnapClient {
-    return new GnapClient(readConfigFile(path));
+  /**
+   * Loads `path` and the key it names. Does not discover. `cache` is optional: with none, the
+   * client's caches are sealed under a random key held in this process's memory.
+   */
+  static fromFile(path: string, cache?: TokenCacheOptions): GnapClient {
+    return new GnapClient(readConfigFile(path), cache);
   }
 
-  /** A client for an already-resolved configuration. */
-  static create(config: ResolvedConfig): GnapClient {
-    return new GnapClient(config);
+  /** A client for an already-resolved configuration. `cache` as for {@link GnapClient.fromFile}. */
+  static create(config: ResolvedConfig, cache?: TokenCacheOptions): GnapClient {
+    return new GnapClient(config, cache);
   }
 
   /** Resolves a configuration object. Relative paths start at `baseDir`. */
@@ -326,21 +362,89 @@ export class GnapClient {
    */
   rotate(grant: Grant): Promise<Grant> {
     if (!grant.manage) return Promise.reject(new GnapError('protocol', 'this access token has no manage URI'));
+    // The handle is a token: it names the slot only through the HMAC, never as a key itself.
     const key = `${grant.manage.uri} ${grant.manage.accessToken}`;
-    const done = this.#rotated.get(key);
-    if (done && (done.expiresAt === undefined || done.expiresAt - Date.now() > 60_000)) return Promise.resolve(done);
-    let running = this.#rotating.get(key);
+    const slot = slotKey(this.#cacheKey, `rotating\u0000${key}`);
+    if (this.#ended(grant)) return Promise.reject(new GnapError('validation', 'the grant was revoked'));
+    const done = this.#fresh(key);
+    if (done) return Promise.resolve(done);
+    let running = this.#rotating.get(slot);
     if (!running) {
+      const startedAt = this.#forgetSeq;
       running = this.#rotateNow(grant).then((next) => {
-        this.#rotated.set(key, next);
-        while (this.#rotated.size > 1000) this.#rotated.delete(this.#rotated.keys().next().value!);
+        // Revoked or ended while the request ran: its result is not kept, and not handed back.
+        if (this.#ended(grant, startedAt)) throw new GnapError('validation', 'the grant ended while its token was rotated');
+        this.#rotated.compareAndSet(key, this.#rotated.get(key)?.version, next, next.expiresAt);
         return next;
+      }, (err: unknown) => {
+        // The handle was already spent: another call may have rotated it a moment ago. Read once more.
+        if (err instanceof GnapError && err.gnapError && SPENT_HANDLE.includes(err.gnapError)) {
+          const other = this.#fresh(key);
+          if (other && !this.#ended(grant, startedAt)) return other;
+        }
+        throw err;
       }).finally(() => {
-        this.#rotating.delete(key);
+        this.#rotating.delete(slot);
       });
-      this.#rotating.set(key, running);
+      this.#rotating.set(slot, running);
     }
     return running;
+  }
+
+  /** The rotation already done for this handle, while it still has more than a minute. */
+  #fresh(key: string): Grant | undefined {
+    const done = this.#rotated.get(key)?.value;
+    if (!done || (done.expiresAt !== undefined && done.expiresAt - Date.now() <= 60_000)) return undefined;
+    return redactedGrant(done);
+  }
+
+  /**
+   * Whether `grant` was revoked, or (with `since`, a forget sequence number) its person or provider
+   * session was forgotten after it. A forget before a rotation started does not stop it: the person
+   * may have signed in again.
+   */
+  #ended(grant: Grant, since?: number): boolean {
+    if (grant.continue && this.#revokedSet.has(slotKey(this.#cacheKey, `revoked\u0000${grant.continue.uri}`))) return true;
+    const subject = grant.subject;
+    if (since === undefined || !subject) return false;
+    for (const ref of this.#refsOf({ person: subject.sub, email: subject.email, idpSession: subject.sid })) {
+      const at = this.#forgotten.get(ref);
+      if (at !== undefined && at > since) return true;
+    }
+    return false;
+  }
+
+  #refsOf(subject: { person?: string | undefined; email?: string | undefined; idpSession?: string | undefined }): string[] {
+    const out: string[] = [];
+    if (subject.person) out.push(slotKey(this.#cacheKey, `person\u0000${subject.person}`));
+    if (subject.email) out.push(slotKey(this.#cacheKey, `email\u0000${subject.email.toLowerCase()}`));
+    if (subject.idpSession) out.push(slotKey(this.#cacheKey, `sid\u0000${subject.idpSession}`));
+    return out;
+  }
+
+  /**
+   * Forgets what this client holds for a person or a provider session: the rotations it kept, so an
+   * old grant of theirs is not handed a new token, and any rotation still in flight for them is not
+   * kept either. {@link SignalsReceiver} calls this on every ending event when it is given the client.
+   * A provider session names only that session; otherwise the person is matched by subject, then email.
+   */
+  forget(subject: SubjectRef): void {
+    const seq = ++this.#forgetSeq;
+    const refs = subject.idpSession
+      ? this.#refsOf({ idpSession: subject.idpSession })
+      : this.#refsOf({ person: subject.person, email: subject.email });
+    for (const ref of refs) {
+      this.#forgotten.delete(ref);
+      this.#forgotten.set(ref, seq);
+    }
+    while (this.#forgotten.size > FORGOTTEN_REMEMBERED) this.#forgotten.delete(this.#forgotten.keys().next().value!);
+    this.#rotated.deleteWhere((grant) => {
+      const who = grant.subject;
+      if (!who) return false;
+      if (subject.idpSession) return who.sid === subject.idpSession;
+      if (subject.person && who.sub === subject.person) return true;
+      return !!subject.email && !!who.email && who.email.toLowerCase() === subject.email.toLowerCase();
+    });
   }
 
   async #rotateNow(grant: Grant): Promise<Grant> {
@@ -387,7 +491,7 @@ export class GnapClient {
    */
   async decideGrant(grant: Grant | undefined, access: AccessRequest): Promise<Decision> {
     if (!grant?.subject) return deny('the grant names no subject');
-    if (grant.continue && this.#revoked.includes(grant.continue.uri)) return deny('the grant was revoked');
+    if (grant.continue && this.#revokedSet.has(slotKey(this.#cacheKey, `revoked\u0000${grant.continue.uri}`))) return deny('the grant was revoked');
     if (grant.expiresAt !== undefined && grant.expiresAt <= Date.now()) return deny("the grant's access token has expired");
     return this.decide(grant.subject, access);
   }
@@ -400,8 +504,13 @@ export class GnapClient {
   /** Records a continuation URI {@link GnapClient.decideGrant} treats as revoked. Tests call this without HTTP. */
   rememberRevoked(uri: string | undefined): void {
     if (!uri) return;
-    if (this.#revoked.length >= REVOKED_REMEMBERED) this.#revoked.shift();
-    this.#revoked.push(uri);
+    const slot = slotKey(this.#cacheKey, `revoked\u0000${uri}`);
+    if (this.#revokedSet.has(slot)) return;
+    if (this.#revoked.length >= REVOKED_REMEMBERED) this.#revokedSet.delete(this.#revoked.shift()!);
+    this.#revoked.push(slot);
+    this.#revokedSet.add(slot);
+    // A rotation kept for this grant is dropped with it.
+    this.#rotated.deleteWhere((grant) => grant.continue?.uri === uri);
   }
 
   #startPep(): void {
@@ -479,13 +588,17 @@ export class GnapClient {
     };
     this.#sweep();
     this.#pending.set(pending.id, pending);
-    return pending;
+    redactTokens(pending.continue, 'Continuation');
+    return redactTokens(pending, 'PendingGrant');
   }
 
   #match(hash: string, interactRef: string, allowedIds?: readonly string[]): PendingGrant {
-    if (this.#used.has(hash)) throw new GnapError('validation', 'this interaction finish was already used');
-    for (const pending of this.#pending.values()) {
-      if (allowedIds && !allowedIds.includes(pending.id)) continue;
+    if (this.#used.has(this.#usedSlot(hash))) throw new GnapError('validation', 'this interaction finish was already used');
+    // With allowedIds only those slots are opened; a push finish has no browser, so every one is.
+    const candidates = allowedIds
+      ? allowedIds.map((id) => this.#pending.get(id)?.value).filter((one): one is PendingGrant => !!one && allowedIds.includes(one.id))
+      : [...this.#pending.values()].map((one) => one.value);
+    for (const pending of candidates) {
       const expected = interactionHash(pending.clientNonce, pending.serverNonce, interactRef, pending.grantEndpoint);
       if (!hashEqual(hash, expected)) continue;
       if (Date.now() - pending.createdAt > this.config.transactionTtlSec * 1000) {
@@ -499,9 +612,13 @@ export class GnapClient {
       : 'the interaction hash matches no grant in progress');
   }
 
+  #usedSlot(hash: string): string {
+    return slotKey(this.#cacheKey, `used\u0000${hash}`);
+  }
+
   async #finish(pending: PendingGrant, interactRef: string, hash: string): Promise<FinishedGrant> {
     this.#pending.delete(pending.id);
-    this.#used.add(hash);
+    this.#used.add(this.#usedSlot(hash));
     if (this.#used.size > 1000) this.#used.delete(this.#used.values().next().value!);
     const due = pending.continueNotBefore - Date.now();
     if (due > 0) await sleep(Math.min(due, this.config.maxWaitSec * 1000));
@@ -641,7 +758,7 @@ export class GnapClient {
       })
       : previous.previous?.subject;
     const expiresIn = typeof at.expires_in === 'number' ? at.expires_in : undefined;
-    return {
+    return redactedGrant({
       accessToken: at.value,
       bearer,
       access: at.access,
@@ -651,7 +768,7 @@ export class GnapClient {
       ...(this.#instanceId ? { instanceId: this.#instanceId } : {}),
       ...(subject ? { subject } : {}),
       ...(grantIdOf(cont?.uri) ? { grantId: grantIdOf(cont?.uri) } : {}),
-    };
+    });
   }
 
   #expect(grant: Grant, expectedSub: string | undefined): void {
@@ -712,13 +829,9 @@ export class GnapClient {
   }
 
   #sweep(): void {
+    // The size bound is the cache's own, at the insert: expired entries go first, then the oldest.
     const cutoff = Date.now() - this.config.transactionTtlSec * 1000;
-    for (const [id, pending] of this.#pending) if (pending.createdAt < cutoff) this.#pending.delete(id);
-    while (this.#pending.size > 1000) {
-      const oldest = this.#pending.keys().next().value;
-      if (oldest === undefined) break;
-      this.#pending.delete(oldest);
-    }
+    this.#pending.deleteWhere((pending) => pending.createdAt < cutoff);
   }
 }
 

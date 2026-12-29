@@ -34,7 +34,12 @@ export type { Person } from './subject.ts';
 export { createSelfSignedKeyPair } from './x509.ts';
 export { SignalsReceiver } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions, SignedRequest } from './ssf/receiver.ts';
-export { MemorySessionIndex, trackedFromPerson } from './ssf/session-index.ts';
-export type { SessionIndex, TrackedSession } from './ssf/session-index.ts';
+export { HashedSessionIndex, MemorySessionIndex, trackedFromPerson } from './ssf/session-index.ts';
+export type { MemorySessionIndexOptions, SessionIndex, TrackedSession } from './ssf/session-index.ts';
+export {
+  RandomCacheKeyProvider, StaticCacheKeyProvider, slotKey, sealEntry, openEntry, cacheAad,
+  DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME,
+} from './cache.ts';
+export type { CacheEnvelope, CacheKey, CacheKeyProvider, CacheLifetimes, TokenCacheOptions } from './cache.ts';
 export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export type { SubjectRef } from './ssf/events.ts';

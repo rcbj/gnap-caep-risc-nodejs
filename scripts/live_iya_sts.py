@@ -1007,11 +1007,20 @@ def main():
         emit(client, sts_origin, token, session_id, "credential-change")
         wait_for(
             driver,
-            lambda row: row.get("signedIn") is True and any(
+            lambda row: row.get("signedIn") is False and any(
                 item.get("type") == CREDENTIAL_CHANGE for item in row.get("events") or []
             ),
-            "credential-change while still signed in",
+            "credential-change to end the local session",
         )
+        # A credential-change ends the session (DEFAULT_ENDING_EVENTS); sign in again for the second event.
+        driver.sign_in()
+        wait_for(
+            driver,
+            lambda row: row.get("signedIn") is True and "polling" in str(row.get("receiver") or ""),
+            "the demo signed in again",
+        )
+        token = mint_admin(client, sts_origin, secret)
+        session_id = session_id_for(client, sts_origin, token, username)
         emit(client, sts_origin, token, session_id, "session-revoked")
         finished = wait_for(
             driver,

@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { EVENT, GnapError, SignalsReceiver, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
+import { EVENT, GnapError, MemorySessionIndex, RandomCacheKeyProvider, SignalsReceiver, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -165,12 +165,12 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
       user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:alice' },
       session: { format: 'opaque', id: 'IDP-A1' },
     });
-    deliver(stub, EVENT.credentialChange, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' }, { credential_type: 'password' });
+    deliver(stub, EVENT.assuranceLevelChange, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' }, { namespace: 'NIST-AAL', current_level: 'nist-aal1' });
     await receiver.pollOnce();
     assert.deepEqual(ended, [['L-a1']]);
     assert.equal(seen.length, 2);
     assert.equal(seen[0]?.ended, true);
-    assert.equal(seen[1]?.type, EVENT.credentialChange);
+    assert.equal(seen[1]?.type, EVENT.assuranceLevelChange);
     assert.equal(seen[1]?.ended, false);
     const poll = signed.find((request) => request.url.includes('/ssf/poll/'));
     assert.equal(poll?.method, 'POST');
@@ -234,5 +234,99 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
     assert.deepEqual(ended, [['L-c1']]);
     assert.equal(refusals.length, 1);
     receiver.stop();
+  });
+});
+
+describe('the receiver ends exactly the sessions an event names, through a shared index', { concurrency: 1 }, () => {
+  let stub: Stub;
+  before(async () => { stub = await startTransmitter(); });
+  after(async () => { await stub.close(); });
+  const quiet = { info() {}, warn() {}, error() {} };
+
+  function pair(index: MemorySessionIndex, forgotten: unknown[] = []) {
+    const ended: string[][] = [];
+    // One key for both processes, as an application with a shared index configures it.
+    const cacheKeyProvider = new RandomCacheKeyProvider();
+    const make = () => new SignalsReceiver({
+      transmitter: stub.url,
+      headers: () => ({ authorization: 'GNAP app-token' }),
+      onEndSessions: (ids) => { ended.push([...ids].sort()); },
+      sessionIndex: index,
+      cacheKeyProvider,
+      client: { forget: (subject) => { forgotten.push(subject); } },
+      pollIntervalMs: 60_000,
+      log: quiet,
+    });
+    return { tracking: make(), polling: make(), ended };
+  }
+
+  const alice = { format: 'iss_sub', iss: '', sub: 'urn:uuid:alice' };
+  const cases: Array<[string, string, (url: string) => object, string[]]> = [
+    ['session-revoked naming a provider session', EVENT.sessionRevoked, (url) => ({
+      format: 'complex', user: { ...alice, iss: url }, session: { format: 'opaque', id: 'IDP-A1' },
+    }), ['L-a1']],
+    ['session-revoked naming only the person', EVENT.sessionRevoked, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['credential-change', EVENT.credentialChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['token-claims-change', EVENT.tokenClaimsChange, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['RISC sessions-revoked', EVENT.sessionsRevoked, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['account-disabled', EVENT.accountDisabled, () => ({ format: 'email', email: 'ALICE@example.com' }), ['L-a1', 'L-a2']],
+    ['account-purged', EVENT.accountPurged, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['credential-compromise', EVENT.credentialCompromise, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+    ['identifier-changed', EVENT.identifierChanged, (url) => ({ ...alice, iss: url }), ['L-a1', 'L-a2']],
+  ];
+
+  for (const [name, type, subject, expected] of cases) {
+    it(`${name} ends ${expected.join(' and ')}, and nothing else`, async () => {
+      const index = new MemorySessionIndex();
+      const forgotten: unknown[] = [];
+      const { tracking, polling, ended } = pair(index, forgotten);
+      await tracking.track(session('L-a1', 'alice', 'IDP-A1'));
+      await tracking.track(session('L-a2', 'alice', 'IDP-A2'));
+      await tracking.track(session('L-b1', 'bob', 'IDP-B1'));
+      await polling.start();
+      deliver(stub, type, subject(stub.url));
+      await polling.pollOnce();
+      await polling.pollOnce();
+      polling.stop();
+      tracking.stop();
+      assert.deepEqual(ended, [expected]);
+      assert.deepEqual(index.byPerson('urn:uuid:bob'), [], 'bob is in the index under an HMAC slot, not his subject');
+      assert.equal(index.size, 3 - expected.length, 'exactly the ended sessions left the shared index');
+      assert.equal(forgotten.length, 1, 'the client was told to forget the subject');
+    });
+  }
+
+  it('an event that does not end sessions leaves every one, and tells the client nothing', async () => {
+    const index = new MemorySessionIndex();
+    const forgotten: unknown[] = [];
+    const { tracking, polling, ended } = pair(index, forgotten);
+    await tracking.track(session('L-a1', 'alice', 'IDP-A1'));
+    await polling.start();
+    deliver(stub, EVENT.assuranceLevelChange, { ...alice, iss: stub.url });
+    await polling.pollOnce();
+    await polling.pollOnce();
+    polling.stop();
+    assert.deepEqual(ended, []);
+    assert.equal(index.size, 1);
+    assert.deepEqual(forgotten, []);
+  });
+
+  it('works with the default index and no options, and warns once for an application index with no key', async () => {
+    const warned: string[] = [];
+    const log = { info() {}, warn: (line: string) => { warned.push(line); }, error() {} };
+    const ended: string[][] = [];
+    const plain = new SignalsReceiver({ transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), onEndSessions: (ids) => { ended.push(ids); }, pollIntervalMs: 60_000, log });
+    await plain.track(session('L-x', 'xavier', 'IDP-X'));
+    await plain.start();
+    deliver(stub, EVENT.sessionRevoked, { format: 'complex', session: { format: 'opaque', id: 'IDP-X' } });
+    await plain.pollOnce();
+    await plain.pollOnce();
+    plain.stop();
+    assert.deepEqual(ended, [['L-x']]);
+    assert.deepEqual(warned, []);
+    const own = new MemorySessionIndex();
+    new SignalsReceiver({ transmitter: stub.url, onEndSessions: () => undefined, sessionIndex: own, log });
+    assert.equal(warned.length, 1);
+    assert.match(warned[0]!, /cacheKeyProvider/);
   });
 });

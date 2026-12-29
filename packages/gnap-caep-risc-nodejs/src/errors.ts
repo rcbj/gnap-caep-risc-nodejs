@@ -26,8 +26,11 @@ export class GnapError extends Error {
   readonly gnapError?: string;
   /** The `context` the grant request was started with, when a finish fails after the browser returns. */
   context?: unknown;
-  /** A replacement `continue` from the error body. */
-  readonly continuation?: ErrorContinuation;
+  /**
+   * A replacement `continue` from the error body. It carries a token, so it is not enumerable: a
+   * logged or inspected error does not print it, and its own `toString` and `util.inspect` are redacted.
+   */
+  declare readonly continuation?: ErrorContinuation;
   /** The HTTP status that caused it, when a server answered one (401 from a transmitter, for example). */
   readonly status?: number;
 
@@ -43,7 +46,12 @@ export class GnapError extends Error {
     this.code = code;
     if (options.gnapError) this.gnapError = options.gnapError;
     if (options.context !== undefined) this.context = options.context;
-    if (options.continuation) this.continuation = options.continuation;
+    if (options.continuation) {
+      const text = 'Continuation [redacted]';
+      Object.defineProperty(options.continuation, 'toString', { value: () => text, enumerable: false, configurable: true });
+      Object.defineProperty(options.continuation, Symbol.for('nodejs.util.inspect.custom'), { value: () => text, enumerable: false, configurable: true });
+      Object.defineProperty(this, 'continuation', { value: options.continuation, enumerable: false, writable: false, configurable: true });
+    }
     if (options.status !== undefined) this.status = options.status;
   }
 }

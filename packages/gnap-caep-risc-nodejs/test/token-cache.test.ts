@@ -1,0 +1,350 @@
+// SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+// SPDX-License-Identifier: MIT
+//
+// What the library keeps between calls: sealed entries, HMAC slots, lifetimes at read, versions and
+// compare-and-set, rotation that never keeps a grant that ended while it ran, and redaction. The
+// default path needs nothing configured; every option is also shown off.
+
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { inspect } from 'node:util';
+import { after, before, describe, it } from 'node:test';
+import {
+  cacheAad, GnapClient, GnapError, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
+  sealEntry, slotKey, StaticCacheKeyProvider, type Grant, type SessionIndex, type TrackedSession,
+} from '../src/index.ts';
+import { SealedMemoryCache, type StoredEntry } from '../src/cache.ts';
+import { startStub, stubConfig, together, type Stub } from './concurrency-stub.ts';
+
+function clientOf(stub: Stub, cache?: Parameters<typeof GnapClient.create>[1]): GnapClient {
+  return GnapClient.create(GnapClient.resolve(stubConfig(stub), process.cwd()), cache);
+}
+
+async function signIn(stub: Stub, gnap: GnapClient, sub: string): Promise<Grant> {
+  const started = await gnap.requestGrant();
+  assert.ok('pending' in started);
+  return (await gnap.finishRedirect(stub.finishFor(started.redirectUrl, sub), { allowedIds: [started.pending.id] })).grant;
+}
+
+function noSecretIn(text: string, secrets: string[]): void {
+  for (const secret of secrets) assert.ok(!text.includes(secret), `${JSON.stringify(text.slice(0, 200))} carries a secret`);
+}
+
+describe('token cache: the envelope', () => {
+  it('seals with AES-256-GCM under the current key and opens by the entry\'s kid', () => {
+    const provider = new RandomCacheKeyProvider();
+    const env = sealEntry(provider, 'ns', 'slot', Buffer.from('secret-value'));
+    assert.equal(env.v, 1);
+    assert.equal(Buffer.from(env.nonce, 'base64url').length, 12);
+    assert.equal(Buffer.from(env.ct, 'base64url').length, 'secret-value'.length + 16);
+    assert.equal(openEntry(provider, 'ns', 'slot', env)?.toString(), 'secret-value');
+    const again = sealEntry(provider, 'ns', 'slot', Buffer.from('secret-value'));
+    assert.notEqual(again.nonce, env.nonce, 'a fresh nonce per write');
+  });
+
+  it('binds the namespace, the slot and the kid: moved or altered, an entry does not open', () => {
+    const provider = new RandomCacheKeyProvider();
+    const env = sealEntry(provider, 'ns', 'slot', Buffer.from('v'));
+    assert.equal(openEntry(provider, 'other', 'slot', env), undefined);
+    assert.equal(openEntry(provider, 'ns', 'slot-2', env), undefined);
+    assert.equal(openEntry(provider, 'ns', 'slot', { ...env, kid: 'nope' }), undefined);
+    const ct = Buffer.from(env.ct, 'base64url');
+    ct[0] = ct[0]! ^ 1;
+    assert.equal(openEntry(provider, 'ns', 'slot', { ...env, ct: ct.toString('base64url') }), undefined);
+    assert.equal(openEntry(provider, 'ns', 'slot', 'legacy plaintext'), undefined);
+    assert.equal(openEntry(new RandomCacheKeyProvider(), 'ns', 'slot', env), undefined, 'another process\'s key');
+  });
+
+  it('builds the AAD from length-prefixed parts', () => {
+    const aad = cacheAad('ns', 'sl', 'k');
+    const expected = Buffer.concat(['iya-token-cache/v1', 'ns', 'sl', 'k'].map((part) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(Buffer.byteLength(part));
+      return Buffer.concat([length, Buffer.from(part)]);
+    }));
+    assert.deepEqual(aad, expected);
+  });
+
+  it('a static provider rotates: writes with the current key, reads older entries by kid', () => {
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const index = randomBytes(32);
+    const old = new StaticCacheKeyProvider({ k1 }, 'k1', index);
+    const env = sealEntry(old, 'ns', 's', Buffer.from('x'));
+    const rotated = new StaticCacheKeyProvider({ k1, k2: k2.toString('base64url') }, 'k2', index);
+    assert.equal(openEntry(rotated, 'ns', 's', env)?.toString(), 'x');
+    assert.equal(sealEntry(rotated, 'ns', 's', Buffer.from('y')).kid, 'k2');
+    assert.equal(slotKey(old, 'id'), slotKey(rotated, 'id'), 'the index key names the same slots');
+    assert.throws(() => new StaticCacheKeyProvider({ k1: randomBytes(16) }, 'k1', index), /32 bytes/);
+    assert.throws(() => new StaticCacheKeyProvider({ k1 }, 'k9', index), /no cache key/);
+  });
+
+  it('names slots by HMAC-SHA-256 with a provider and SHA-256 without one, never by the id', () => {
+    const provider = new RandomCacheKeyProvider();
+    const slot = slotKey(provider, 'session-1');
+    assert.match(slot, /^[A-Za-z0-9_-]{43}$/);
+    assert.notEqual(slot, slotKey(new RandomCacheKeyProvider(), 'session-1'));
+    assert.equal(slotKey(undefined, 'abc'), 'ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0');
+  });
+
+  it('never prints a key provider\'s keys', () => {
+    const key = randomBytes(32);
+    const provider = new StaticCacheKeyProvider({ k1: key }, 'k1', key);
+    const random = new RandomCacheKeyProvider();
+    for (const one of [provider, random]) {
+      const shown = [inspect(one, { showHidden: true, depth: 9 }), String(one), JSON.stringify(one), `${one}`];
+      for (const text of shown) {
+        assert.match(text, /redacted/);
+        noSecretIn(text, [key.toString('hex'), key.toString('base64'), key.toString('base64url')]);
+      }
+    }
+    random.destroy();
+    assert.equal(openEntry(random, 'ns', 's', sealEntry(new RandomCacheKeyProvider(), 'ns', 's', Buffer.from('x'))), undefined);
+  });
+});
+
+describe('token cache: the sealed memory store', () => {
+  it('holds only envelopes and slots: no id and no value in the backing map', () => {
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<{ token: string }>({ namespace: 't', max: 10, backing });
+    cache.set('session-raw-id', { token: 'tok-SECRET' });
+    const dump = inspect(backing, { depth: 9 }) + JSON.stringify([...backing]);
+    noSecretIn(dump, ['session-raw-id', 'tok-SECRET']);
+    assert.equal(cache.get('session-raw-id')?.value.token, 'tok-SECRET');
+  });
+
+  it('checks the idle timeout and the absolute lifetime at read, and 0 turns either off', () => {
+    let now = 1_000_000;
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 100_000, absoluteLifetime: 1_000_000, now: () => now });
+    cache.set('a', 'A');
+    now += 70_000;
+    assert.equal(cache.get('a')?.value, 'A', 'read, and lastUsedAt written back');
+    now += 80_000;
+    assert.equal(cache.get('a')?.value, 'A', '150 s after the write, 80 s after the last use');
+    now += 101_000;
+    assert.equal(cache.get('a'), undefined, 'idle');
+    assert.equal(cache.size, 0, 'deleted at the read');
+    const lasting = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 100_000, now: () => now });
+    lasting.set('b', 'B');
+    now += 99_000;
+    assert.equal(lasting.get('b')?.value, 'B', 'idle off');
+    now += 1_000;
+    assert.equal(lasting.get('b'), undefined, 'absolute');
+    const forever = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, now: () => now });
+    forever.set('c', 'C');
+    now += 10 ** 10;
+    assert.equal(forever.get('c')?.value, 'C', 'both off');
+  });
+
+  it('writes lastUsedAt back at most once a minute', () => {
+    let now = 0;
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing, now: () => now });
+    cache.set('a', 'A');
+    const slot = cache.slot('a');
+    now = 30_000;
+    cache.get('a');
+    assert.equal(backing.get(slot)!.lastUsedAt, 0);
+    now = 61_000;
+    cache.get('a');
+    assert.equal(backing.get(slot)!.lastUsedAt, 61_000);
+    assert.equal(backing.get(slot)!.version, 1, 'a touch is not a new version');
+  });
+
+  it('deletes an entry that does not open, and reports it absent', () => {
+    const backing = new Map<string, StoredEntry>();
+    const writer = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing });
+    writer.set('a', 'A');
+    const reader = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing });
+    assert.equal(reader.get('a'), undefined);
+    const slot = writer.slot('a');
+    backing.set(slot, { ...backing.get(slot)!, envelope: { v: 1, kid: 'x', nonce: '', ct: '' } });
+    assert.equal(writer.get('a'), undefined);
+    assert.equal(backing.size, 0);
+  });
+
+  it('compare-and-set writes over the version read only, and never over a deleted slot', () => {
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10 });
+    assert.equal(cache.compareAndSet('a', undefined, 'v1'), true);
+    assert.equal(cache.compareAndSet('a', undefined, 'again'), false);
+    const read = cache.get('a')!;
+    assert.equal(cache.compareAndSet('a', read.version, 'v2'), true);
+    assert.equal(cache.compareAndSet('a', read.version, 'stale'), false);
+    assert.equal(cache.get('a')?.value, 'v2');
+    const now = cache.get('a')!;
+    cache.delete('a');
+    assert.equal(cache.compareAndSet('a', now.version, 'resurrected'), false);
+    assert.equal(cache.get('a'), undefined);
+  });
+
+  it('two stores over one backing map: 32 writers per round race by compare-and-set, one wins each round', async () => {
+    const provider = new RandomCacheKeyProvider();
+    const backing = new Map<string, StoredEntry>();
+    const one = new SealedMemoryCache<number>({ namespace: 't', max: 100, backing, cacheKeyProvider: provider });
+    const two = new SealedMemoryCache<number>({ namespace: 't', max: 100, backing, cacheKeyProvider: provider });
+    one.set('k', 0);
+    for (let round = 0; round < 50; round += 1) {
+      const results = await together(32, async (i) => {
+        const store = i % 2 ? one : two;
+        const read = store.get('k')!;
+        await new Promise((resolve) => setImmediate(resolve));
+        return store.compareAndSet('k', read.version, read.value + 1);
+      });
+      assert.equal(results.filter((r) => r.status === 'fulfilled' && r.value).length, 1, `round ${round}`);
+    }
+    assert.equal(two.get('k')?.value, 50);
+  });
+
+  it('keeps its bound at the insert: expired first, then the oldest', () => {
+    let now = 0;
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 3, now: () => now });
+    cache.set('a', 'A', 5);
+    cache.set('b', 'B');
+    cache.set('c', 'C');
+    now = 10;
+    cache.set('d', 'D');
+    assert.equal(cache.size, 3);
+    assert.equal(cache.get('a'), undefined);
+    cache.set('e', 'E');
+    assert.equal(cache.get('b'), undefined, 'the oldest');
+    assert.equal(cache.get('e')?.value, 'E');
+  });
+});
+
+describe('token cache: the session index', () => {
+  const s = (localId: string, person: string, sid?: string): TrackedSession => ({
+    localId, person, email: `${person.toUpperCase()}@Example.com`, ...(sid ? { idpSession: sid } : {}),
+  });
+
+  it('keys no row by what it names, and finds by subject, email and provider session', () => {
+    const index = new MemorySessionIndex();
+    index.add(s('local-AAA', 'alice', 'idp-1'));
+    index.add(s('local-BBB', 'alice', 'idp-2'));
+    index.add(s('local-CCC', 'bob'));
+    assert.deepEqual(index.byPerson('alice').sort(), ['local-AAA', 'local-BBB']);
+    assert.deepEqual(index.byEmail('alice@example.com').sort(), ['local-AAA', 'local-BBB']);
+    assert.deepEqual(index.byIdpSession('idp-2'), ['local-BBB']);
+    assert.deepEqual(index.byPerson('bob'), ['local-CCC']);
+    index.remove('local-AAA');
+    assert.deepEqual(index.byPerson('alice'), ['local-BBB']);
+    assert.deepEqual(index.byIdpSession('idp-1'), []);
+    noSecretIn(inspect(index, { showHidden: true, depth: 9 }), ['local-', 'alice', 'idp-']);
+  });
+
+  it('re-adding a session replaces its old subject links', () => {
+    const index = new MemorySessionIndex(10);
+    index.add(s('L', 'alice', 'idp-1'));
+    index.add(s('L', 'bob', 'idp-9'));
+    assert.deepEqual(index.byPerson('alice'), []);
+    assert.deepEqual(index.byIdpSession('idp-1'), []);
+    assert.deepEqual(index.byPerson('bob'), ['L']);
+    assert.equal(index.size, 1);
+  });
+
+  it('forgets an expired session at the lookup, and bounds the rows', () => {
+    const index = new MemorySessionIndex({ max: 2 });
+    index.add({ ...s('old', 'alice'), expiresAt: new Date(Date.now() - 1) });
+    index.add(s('a', 'bob'));
+    index.add(s('b', 'carol'));
+    assert.equal(index.size, 2);
+    assert.deepEqual(index.byPerson('alice'), []);
+    assert.deepEqual(index.byPerson('bob'), ['a']);
+  });
+
+  it('hands an application index HMAC slots, not subjects, emails or provider sessions', async () => {
+    const seen: TrackedSession[] = [];
+    const inner = new MemorySessionIndex();
+    const spy: SessionIndex = {
+      add: (one) => { seen.push(one); return inner.add(one); },
+      remove: (id) => inner.remove(id),
+      byPerson: (p) => inner.byPerson(p),
+      byEmail: (e) => inner.byEmail(e),
+      byIdpSession: (i) => inner.byIdpSession(i),
+    };
+    const hashed = new HashedSessionIndex(spy, new RandomCacheKeyProvider());
+    await hashed.add(s('L1', 'alice', 'idp-1'));
+    noSecretIn(JSON.stringify(seen), ['alice', 'idp-1', 'example']);
+    assert.equal(seen[0]!.localId, 'L1', 'the local id is handed back to end the session');
+    assert.deepEqual(await hashed.byPerson('alice'), ['L1']);
+    assert.deepEqual(await hashed.byEmail('ALICE@example.COM'), ['L1']);
+    assert.deepEqual(await hashed.byIdpSession('idp-1'), ['L1']);
+  });
+});
+
+describe('token cache: the client', { concurrency: 1 }, () => {
+  let stub: Stub;
+  before(async () => { stub = await startStub({ rotateMs: 40, idTokenAudience: 'concurrency-app' }); });
+  after(async () => { await stub.close(); });
+
+  it('works with nothing configured, and with a static key provider and lifetimes', async () => {
+    const plain = clientOf(stub);
+    assert.match((await signIn(stub, plain, 'default-path')).accessToken, /^user-default-path-/);
+    const key = randomBytes(32);
+    const configured = clientOf(stub, {
+      cacheKeyProvider: new StaticCacheKeyProvider({ k: key }, 'k', key), idleTimeout: 60_000, absoluteLifetime: 120_000,
+    });
+    const grant = await signIn(stub, configured, 'configured');
+    const rotated = await configured.ensureFresh({ ...grant, expiresAt: Date.now() + 1000 });
+    assert.notEqual(rotated.accessToken, grant.accessToken);
+  });
+
+  it('never prints a token: grants, their handles, and errors with a continuation', async () => {
+    const gnap = clientOf(stub);
+    const grant = await signIn(stub, gnap, 'redact-me');
+    const secrets = [grant.accessToken, grant.manage!.accessToken, grant.continue!.accessToken];
+    for (const text of [inspect(grant, { depth: 9 }), String(grant), `${grant}`, inspect({ grant }, { depth: 9 }),
+      inspect(grant.manage), String(grant.continue)]) {
+      noSecretIn(text, secrets);
+    }
+    assert.equal(JSON.parse(JSON.stringify(grant)).accessToken, grant.accessToken, 'JSON keeps tokens for the application\'s own store');
+    const started = await gnap.requestGrant();
+    assert.ok('pending' in started);
+    noSecretIn(inspect(started, { depth: 9 }), [started.pending.continue.accessToken]);
+    const err = new GnapError('protocol', 'too fast', { gnapError: 'too_fast', continuation: { uri: 'https://x/c', accessToken: 'cont-SECRET' } });
+    noSecretIn(inspect(err, { depth: 9 }) + String(err) + JSON.stringify(err) + err.stack, ['cont-SECRET']);
+    assert.equal(err.continuation?.accessToken, 'cont-SECRET', 'still readable by code');
+    noSecretIn(inspect(gnap, { depth: 9, showHidden: true }), secrets);
+  });
+
+  it('a revocation while a rotation is in flight: the rotation is not kept and not handed back', async () => {
+    for (let round = 0; round < 10; round += 1) {
+      const gnap = clientOf(stub);
+      const grant = await signIn(stub, gnap, `revoke-race-${round}`);
+      const expiring = { ...grant, expiresAt: Date.now() + 1000 };
+      const results = await together(8, async (i) => {
+        if (i === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          gnap.rememberRevoked(grant.continue!.uri);
+          return undefined;
+        }
+        return gnap.ensureFresh(expiring);
+      });
+      for (const one of results.slice(1)) {
+        assert.equal(one.status, 'rejected', `round ${round}`);
+        assert.match(String((one as PromiseRejectedResult).reason?.message), /ended while|revoked/);
+      }
+      await assert.rejects(gnap.ensureFresh(expiring), /revoked/, 'and not afterwards either');
+    }
+  });
+
+  it('forget() drops a person\'s kept rotations, and one in flight is not kept; another person is untouched', async () => {
+    for (let round = 0; round < 10; round += 1) {
+      const gnap = clientOf(stub);
+      const alice = await signIn(stub, gnap, `alice-${round}`);
+      const bob = await signIn(stub, gnap, `bob-${round}`);
+      const bobNext = await gnap.ensureFresh({ ...bob, expiresAt: Date.now() + 1000 });
+      const expiring = { ...alice, expiresAt: Date.now() + 1000 };
+      const racing = gnap.ensureFresh(expiring);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      gnap.forget({ person: `alice-${round}` });
+      await assert.rejects(racing, /ended while/);
+      const before = stub.counts.rotate;
+      const again = await gnap.ensureFresh({ ...bob, expiresAt: Date.now() + 1000 });
+      assert.equal(again.accessToken, bobNext.accessToken, 'bob\'s kept rotation is still handed back');
+      assert.equal(stub.counts.rotate, before);
+      // A later sign-in of the same person rotates normally.
+      const later = await signIn(stub, gnap, `alice-${round}`);
+      assert.ok((await gnap.ensureFresh({ ...later, expiresAt: Date.now() + 1000 })).accessToken);
+    }
+  });
+});

@@ -274,6 +274,8 @@ function startReceiver(): void {
     tls: gnap.tls(),
     headers: async (request) => gnap.authorizationHeaders(await streamGrant(gnap), request),
     description: `gnap-caep-risc-nodejs demo (${gnap.config.application})`,
+    // An ending event also drops the client's cached token rotations for that person.
+    client: gnap,
     ...(SSF.pollIntervalMs ? { pollIntervalMs: SSF.pollIntervalMs } : {}),
     // The transmitter refused the stream grant's token (revoked, expired, or the grant finalized).
     // Drop it; the next call's headers() requests a new client-only grant.
@@ -483,7 +485,7 @@ ${notice ? `<p class="notice">${esc(notice)}</p>` : ''}
 ${stream ? `<tr><th>Stream</th><td>${esc(stream.stream_id)}<br><small>poll delivery (RFC 8936) at ${esc(stream.delivery?.endpoint_url)}</small></td></tr>
 <tr><th>Authentication</th><td>${esc(proofPhrase(gnap))}</td></tr>
 <tr><th>Delivers</th><td>${delivered.map((t) => `<span class="badge ${familyOf(t).toLowerCase()}">${familyOf(t)}</span> ${esc(shortType(t))}`).join('<br>') || '(nothing yet)'}</td></tr>` : ''}
-<tr><th>Ends this session on</th><td>session-revoked, account-disabled, account-purged, credential-compromise, sessions-revoked</td></tr>
+<tr><th>Ends this session on</th><td>session-revoked, credential-change, token-claims-change, account-disabled, account-purged, credential-compromise, sessions-revoked, identifier-changed</td></tr>
 </table>
 ${stream ? `<form method="post" action="${base}/signals/verify" class="inline" id="verify-form"><button type="submit">Request verification event</button></form>` : ''}
 </section>

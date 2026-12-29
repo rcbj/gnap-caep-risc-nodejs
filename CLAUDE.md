@@ -37,6 +37,8 @@ const done = await gnap.finishRedirect(query, { allowedIds });
 
 The package README and `packages/gnap-caep-risc-nodejs/docs/guide.md` are the reference. A bearer token is refused.
 
+What the library keeps between calls (pending grants, kept rotations, used hashes, revoked URIs, the session index) is sealed with AES-256-GCM under a random per-process key and keyed by HMAC-SHA-256 slots (`src/cache.ts`, `src/ssf/session-index.ts`); `packages/gnap-caep-risc-nodejs/docs/token-cache.md` is the page, and lists every default. It needs no configuration; `cacheKeyProvider` is the one opt-in. Never key a new map by a token, a session id or a subject: use `SealedMemoryCache` or `slotKey()`. `test/token-cache.test.ts` holds it.
+
 ## Tests
 
 ```sh

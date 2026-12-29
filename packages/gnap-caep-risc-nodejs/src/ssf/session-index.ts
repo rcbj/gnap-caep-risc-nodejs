@@ -2,6 +2,8 @@
 // A Shared Signals event names the provider's view — a person by their subject, a session by the
 // provider's session id (the ID token `sid`) — and this index turns that into local sessions to end.
 
+import { openEntry, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
+
 /** What one of the application's sessions is known by. */
 export interface TrackedSession {
   /** The application's own session id. */
@@ -29,56 +31,185 @@ export interface SessionIndex {
   byIdpSession(idpSession: string): string[] | Promise<string[]>;
 }
 
-/** One process's memory, bounded: expired sessions go first, then the oldest. */
-export class MemorySessionIndex implements SessionIndex {
-  readonly #sessions = new Map<string, TrackedSession>();
-  readonly #max: number;
+export interface MemorySessionIndexOptions {
+  /** At most this many sessions. Default 100000. */
+  max?: number;
+  /** The key the index seals and names its rows with. Default: a random key in this process's memory. */
+  cacheKeyProvider?: CacheKeyProvider;
+}
 
-  constructor(max = 100_000) {
-    this.#max = max;
+interface Row {
+  envelope: CacheEnvelope;
+  expiresAt?: number;
+  person?: string;
+  email?: string;
+  idpSession?: string;
+}
+
+const NAMESPACE = 'ssf-session-index';
+
+/**
+ * One process's memory, bounded: expired sessions go first, then the oldest. No row is keyed by what
+ * it names: the local session id, the subject, the email and the provider session are each an
+ * HMAC-SHA-256 slot, and the local session id a row hands back is sealed (AES-256-GCM) under the
+ * index's key. A lookup reads only the rows its slot names.
+ */
+export class MemorySessionIndex implements SessionIndex {
+  readonly #rows = new Map<string, Row>();
+  readonly #byPerson = new Map<string, Set<string>>();
+  readonly #byEmail = new Map<string, Set<string>>();
+  readonly #byIdpSession = new Map<string, Set<string>>();
+  readonly #max: number;
+  readonly #key: CacheKeyProvider;
+
+  constructor(options: number | MemorySessionIndexOptions = {}) {
+    const resolved = typeof options === 'number' ? { max: options } : options;
+    this.#max = resolved.max ?? 100_000;
+    this.#key = resolved.cacheKeyProvider ?? new RandomCacheKeyProvider();
+    const text = 'MemorySessionIndex [redacted]';
+    Object.defineProperty(this, 'toString', { value: () => text, enumerable: false });
+    Object.defineProperty(this, 'toJSON', { value: () => text, enumerable: false });
+    Object.defineProperty(this, Symbol.for('nodejs.util.inspect.custom'), { value: () => text, enumerable: false });
+  }
+
+  /** How many sessions are held. */
+  get size(): number {
+    return this.#rows.size;
+  }
+
+  #slot(kind: string, value: string): string {
+    return slotKey(this.#key, `${NAMESPACE}\u0000${kind}\u0000${value}`);
+  }
+
+  #link(map: Map<string, Set<string>>, key: string | undefined, slot: string): void {
+    if (!key) return;
+    let set = map.get(key);
+    if (!set) map.set(key, (set = new Set()));
+    set.add(slot);
+  }
+
+  #unlink(map: Map<string, Set<string>>, key: string | undefined, slot: string): void {
+    if (!key) return;
+    const set = map.get(key);
+    if (!set) return;
+    set.delete(slot);
+    if (!set.size) map.delete(key);
+  }
+
+  #drop(slot: string): void {
+    const row = this.#rows.get(slot);
+    if (!row) return;
+    this.#rows.delete(slot);
+    this.#unlink(this.#byPerson, row.person, slot);
+    this.#unlink(this.#byEmail, row.email, slot);
+    this.#unlink(this.#byIdpSession, row.idpSession, slot);
   }
 
   add(session: TrackedSession): void {
-    if (this.#sessions.size >= this.#max && !this.#sessions.has(session.localId)) {
+    const slot = this.#slot('local', session.localId);
+    this.#drop(slot);
+    if (this.#rows.size >= this.#max) {
       const now = Date.now();
-      for (const [key, value] of this.#sessions) if (value.expiresAt && value.expiresAt.getTime() <= now) this.#sessions.delete(key);
-      while (this.#sessions.size >= this.#max) {
-        const oldest = this.#sessions.keys().next().value;
+      for (const [key, value] of this.#rows) if (value.expiresAt !== undefined && value.expiresAt <= now) this.#drop(key);
+      while (this.#rows.size >= this.#max) {
+        const oldest = this.#rows.keys().next().value;
         if (oldest === undefined) break;
-        this.#sessions.delete(oldest);
+        this.#drop(oldest);
       }
     }
-    this.#sessions.set(session.localId, { ...session, email: session.email?.toLowerCase() });
+    const email = session.email?.toLowerCase();
+    const row: Row = {
+      envelope: sealEntry(this.#key, NAMESPACE, slot, Buffer.from(session.localId, 'utf8')),
+      ...(session.expiresAt ? { expiresAt: session.expiresAt.getTime() } : {}),
+      ...(session.person ? { person: this.#slot('person', session.person) } : {}),
+      ...(email ? { email: this.#slot('email', email) } : {}),
+      ...(session.idpSession ? { idpSession: this.#slot('sid', session.idpSession) } : {}),
+    };
+    this.#rows.set(slot, row);
+    this.#link(this.#byPerson, row.person, slot);
+    this.#link(this.#byEmail, row.email, slot);
+    this.#link(this.#byIdpSession, row.idpSession, slot);
   }
 
   remove(localId: string): void {
-    this.#sessions.delete(localId);
+    this.#drop(this.#slot('local', localId));
   }
 
-  #find(match: (session: TrackedSession) => boolean): string[] {
+  #find(map: Map<string, Set<string>>, key: string): string[] {
     const now = Date.now();
     const out: string[] = [];
-    for (const [key, value] of this.#sessions) {
-      if (value.expiresAt && value.expiresAt.getTime() <= now) {
-        this.#sessions.delete(key);
+    for (const slot of [...(map.get(key) ?? [])]) {
+      const row = this.#rows.get(slot);
+      if (!row || (row.expiresAt !== undefined && row.expiresAt <= now)) {
+        this.#drop(slot);
         continue;
       }
-      if (match(value)) out.push(key);
+      const plain = openEntry(this.#key, NAMESPACE, slot, row.envelope);
+      if (!plain) {
+        this.#drop(slot);
+        continue;
+      }
+      out.push(plain.toString('utf8'));
     }
     return out;
   }
 
   byPerson(person: string): string[] {
-    return this.#find((session) => session.person === person);
+    return this.#find(this.#byPerson, this.#slot('person', person));
   }
 
   byEmail(email: string): string[] {
-    const wanted = email.toLowerCase();
-    return this.#find((session) => session.email === wanted);
+    return this.#find(this.#byEmail, this.#slot('email', email.toLowerCase()));
   }
 
   byIdpSession(idpSession: string): string[] {
-    return this.#find((session) => session.idpSession === idpSession);
+    return this.#find(this.#byIdpSession, this.#slot('sid', idpSession));
+  }
+}
+
+/**
+ * Hands an application's own index HMAC-SHA-256 slots instead of the subject, the email and the
+ * provider session. The local session id stays as it is: the index hands it back to end the session.
+ * {@link SignalsReceiver} wraps an application's index in this when it is given a `cacheKeyProvider`.
+ */
+export class HashedSessionIndex implements SessionIndex {
+  readonly #inner: SessionIndex;
+  readonly #key: CacheKeyProvider;
+
+  constructor(inner: SessionIndex, cacheKeyProvider: CacheKeyProvider) {
+    this.#inner = inner;
+    this.#key = cacheKeyProvider;
+  }
+
+  #slot(kind: string, value: string): string {
+    return slotKey(this.#key, `${NAMESPACE}\u0000${kind}\u0000${value}`);
+  }
+
+  add(session: TrackedSession): void | Promise<void> {
+    const email = session.email?.toLowerCase();
+    return this.#inner.add({
+      localId: session.localId,
+      ...(session.person ? { person: this.#slot('person', session.person) } : {}),
+      ...(email ? { email: this.#slot('email', email) } : {}),
+      ...(session.idpSession ? { idpSession: this.#slot('sid', session.idpSession) } : {}),
+      ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+    });
+  }
+
+  remove(localId: string): void | Promise<void> {
+    return this.#inner.remove(localId);
+  }
+
+  byPerson(person: string): string[] | Promise<string[]> {
+    return this.#inner.byPerson(this.#slot('person', person));
+  }
+
+  byEmail(email: string): string[] | Promise<string[]> {
+    return this.#inner.byEmail(this.#slot('email', email.toLowerCase()));
+  }
+
+  byIdpSession(idpSession: string): string[] | Promise<string[]> {
+    return this.#inner.byIdpSession(this.#slot('sid', idpSession));
   }
 }
 

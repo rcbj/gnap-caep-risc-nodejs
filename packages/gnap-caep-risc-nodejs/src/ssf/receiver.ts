@@ -21,7 +21,8 @@ import { applicationOf, eventStreamValue, POLICIES_CHANGED_EVENT, wantsEvents, t
 import { trimTrailingSlashes } from '../text.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
-import { MemorySessionIndex, type SessionIndex, type TrackedSession } from './session-index.ts';
+import { HashedSessionIndex, MemorySessionIndex, type SessionIndex, type TrackedSession } from './session-index.ts';
+import type { CacheKeyProvider } from '../cache.ts';
 
 const POLL_METHOD = 'urn:ietf:rfc:8936';
 
@@ -67,8 +68,21 @@ export interface SignalsReceiverOptions {
   endOn?: readonly string[];
   /** Called with the local sessions an event ends. End them in the application's session store. */
   onEndSessions: (localIds: string[], event: SignalEvent) => void | Promise<void>;
-  /** The session index. The default is this process's memory. */
+  /** The session index. The default is this process's memory, keyed by HMAC slots and sealed. */
   sessionIndex?: SessionIndex;
+  /**
+   * The key session-index slots are made with. With the default index: the key it seals and names
+   * rows with (default random, in memory). With an application's `sessionIndex`: the receiver hands
+   * that index HMAC-SHA-256 slots in place of the subject, the email and the provider session. Without
+   * it an application's index gets them as they are, and the receiver warns once.
+   */
+  cacheKeyProvider?: CacheKeyProvider;
+  /**
+   * The GNAP client whose cached token rotations an ending event should drop, so a grant of the
+   * person (or provider session) it names is not handed a new token afterwards. Pass the client
+   * whose grants the tracked sessions hold.
+   */
+  client?: { forget(subject: SubjectRef): void };
   /** A description of the stream, shown at the transmitter. */
   description?: string;
   /** How long to wait between polls when nothing was waiting, in milliseconds. Default 5000. */
@@ -155,7 +169,14 @@ export class SignalsReceiver {
       ...options,
       transmitter: trimTrailingSlashes(options.transmitter),
     };
-    this.#index = options.sessionIndex ?? new MemorySessionIndex();
+    if (!options.sessionIndex) {
+      this.#index = new MemorySessionIndex(options.cacheKeyProvider ? { cacheKeyProvider: options.cacheKeyProvider } : {});
+    } else if (options.cacheKeyProvider) {
+      this.#index = new HashedSessionIndex(options.sessionIndex, options.cacheKeyProvider);
+    } else {
+      this.#index = options.sessionIndex;
+      this.#options.log.warn('ssf: the application\'s sessionIndex is given subjects, emails and provider session ids as they are; set cacheKeyProvider to give it HMAC slots instead');
+    }
     this.#eventsRequested = [...(options.eventsRequested ?? DEFAULT_EVENTS_REQUESTED)];
   }
 
@@ -453,7 +474,16 @@ export class SignalsReceiver {
     for (const [type, body] of Object.entries(events)) {
       const subject = subjectOf(payload.sub_id ?? body?.subject, this.#config!.issuer);
       const sessions = await this.#sessionsFor(type, subject);
-      const ends = this.#options.endOn.includes(type) && sessions.length > 0;
+      const ending = this.#options.endOn.includes(type);
+      if (ending && this.#options.client) {
+        // Before the application ends its sessions: a rotation of theirs in flight is not kept.
+        try {
+          this.#options.client.forget(subject);
+        } catch (err) {
+          this.#options.log.error(`ssf: the client did not forget the subject of ${type}: ${(err as Error).message}`);
+        }
+      }
+      const ends = ending && sessions.length > 0;
       const event: SignalEvent = {
         type, payload: body ?? {}, subject, jti, sessions, ended: ends,
         iat: typeof payload.iat === 'number' ? payload.iat : undefined,

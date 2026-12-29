@@ -47,12 +47,17 @@ The default set is the CAEP session and credential events and the RISC account e
 An event ends the matching local sessions when its type is in `endOn`. The default, `DEFAULT_ENDING_EVENTS`, is:
 
 - `session-revoked`
+- `credential-change`
+- `token-claims-change` (the person signs in again and gets the new claims)
 - `account-disabled`
 - `account-purged`
 - `credential-compromise`
 - `sessions-revoked` (RISC, deprecated in favour of CAEP's session-revoked, and still ended)
+- `identifier-changed`
 
-Anything else is delivered to `receiver.on(type, handler)` and to `on('*')`, and the session continues. A `credential-change` is recorded. It does not end the session.
+Anything else is delivered to `receiver.on(type, handler)` and to `on('*')`, and the session continues. To keep a session through a `credential-change`, pass an `endOn` without it.
+
+Pass `client: gnap` and an ending event also drops the rotations the client kept for that person, so an old grant of theirs is not handed a new token. How the index and the client's caches are sealed and keyed is [the token cache](token-cache.md).
 
 ## How a session is matched
 
@@ -60,7 +65,7 @@ Anything else is delivered to `receiver.on(type, handler)` and to `on('*')`, and
 
 A session event that names a provider session ends only the local sessions started from that provider session. Any other event ends every local session of that person, matched by subject and then by email. A verification event and a stream-updated event match nobody: the first is tied to the `state` this process sent to `verify`, and the second updates the stream, not a person.
 
-The default index is this process's memory. Several processes need one shared `SessionIndex`, or an event received on one process cannot end a session another process created.
+The default index is this process's memory, sealed and keyed by HMAC slots. Several processes need one shared `SessionIndex`, or an event received on one process cannot end a session another process created. Give every process's receiver the same `cacheKeyProvider` and the shared index is handed HMAC slots instead of subjects, emails and provider session ids; without one the receiver warns once.
 
 ## What is checked before an event counts
 

@@ -1,0 +1,84 @@
+# What the library keeps, and how
+
+The library holds a little state between calls, all of it in this process's memory. It does not keep the application's sessions or the grants it returns: those are the application's, wherever it stores them.
+
+| What | Holds a token | Where |
+|---|---|---|
+| Pending grants, from `requestGrant()` until the finish | the continuation token | `GnapClient`, sealed |
+| The rotations it has done, so a caller with the old grant gets the new one | the access token and the management token | `GnapClient`, sealed |
+| Interaction hashes already used | no | `GnapClient`, by HMAC slot |
+| Continuation URIs this client revoked | no | `GnapClient`, by HMAC slot |
+| The Shared Signals session index | no (local session ids, subjects, emails, provider session ids) | `MemorySessionIndex`, sealed, by HMAC slot |
+
+## Defaults
+
+Nothing needs to be configured. With no option at all:
+
+| Feature | Default |
+|---|---|
+| Encryption of every entry above | **on**: AES-256-GCM under a random 32-byte key made when the client (or index) is built, held in memory only, never exported or logged |
+| Slot names | **on**: HMAC-SHA-256 under a second random key. No session id, subject, email, provider session id, hash or token is a map key |
+| `idleTimeout` | **24 hours** (`0` turns it off) |
+| `absoluteLifetime` | **30 days** (`0` turns it off) |
+| Single-flight rotation and compare-and-set | **on** |
+| Redaction of tokens and keys | **on** |
+| Ending sessions on Shared Signals events | **on when the application runs a `SignalsReceiver`**; nothing changes without one |
+| `cacheKeyProvider` | **off**: the random in-memory key |
+| GNAP key binding | unchanged: every token is bound to the client's key, a `bearer` token is refused |
+
+## Encrypted entries
+
+Every entry is an envelope `{ v: 1, kid, nonce, ct }`: a fresh 12-byte nonce per write, and the ciphertext with its 16-byte tag appended (node:crypto `aes-256-gcm`). The additional authenticated data is the length-prefixed (4-byte big-endian length, then the bytes) concatenation of `iya-token-cache/v1`, the store's namespace, the entry's slot and the key id, so an entry moved to another slot or store does not open. An entry that does not open, names an unknown key, or is not an envelope is deleted and treated as absent: a pending grant is then not found (the person starts again), and a kept rotation is simply not used.
+
+## Key providers
+
+```ts
+interface CacheKeyProvider {
+  current(): { kid: string; key: Uint8Array };   // writes
+  byId(kid: string): Uint8Array | undefined;     // reads, by the entry's kid
+  indexKey(): Uint8Array;                        // HMAC key for slot names
+}
+```
+
+- `RandomCacheKeyProvider` is the default. Its keys die with the process. `destroy()` zero-fills them.
+- `StaticCacheKeyProvider(keys, currentKid, indexKey)` takes 32-byte keys (a `Uint8Array` or base64url), for an application that wants its own. To rotate, add the new key and make it current: older entries stay readable by their `kid` until they expire. Keep `indexKey` the same.
+- A KMS: unwrap the keys once at start and pass a `StaticCacheKeyProvider`, or implement the interface. The library's stores are synchronous, so `current()` and `byId()` are too. No KMS SDK is a dependency of this library.
+
+Pass it to the client, the index or the receiver:
+
+```ts
+const gnap = GnapClient.fromFile('gnap.json', { cacheKeyProvider, idleTimeout: 8 * 3600_000 });
+const receiver = new SignalsReceiver({ ..., sessionIndex: sharedIndex, cacheKeyProvider, client: gnap });
+```
+
+## Hashed slot keys
+
+A slot is `base64url(HMAC-SHA-256(indexKey, id))`, or `base64url(SHA-256(id))` with no provider (`slotKey()`). The session index keeps a row per local session under its slot and a set of slots per subject, per lowercased email and per provider session, each under its own slot; the local session id a lookup hands back is sealed in the row.
+
+An **application's own `SessionIndex`** (shared by several processes) is given values as they are unless the receiver has a `cacheKeyProvider`: then the receiver wraps it in `HashedSessionIndex` and the index sees HMAC slots in place of the subject, the email and the provider session (the local session id is unchanged, since it is handed back to end the session). Every process must use the same `indexKey`. With an application index and no provider, the receiver logs one warning naming `cacheKeyProvider`.
+
+**Upgrading changes slot keys.** Entries an application index wrote before it was given a `cacheKeyProvider` are not found under their new slots: track the sessions again (or let them sign in once more).
+
+## Revocation on Shared Signals
+
+When the application runs a `SignalsReceiver`, an event in `endOn` ends the matching local sessions through the index (so an event received by one process ends a session another process created, when they share an index) and calls `onEndSessions`. The default `endOn`, `DEFAULT_ENDING_EVENTS`, is CAEP `session-revoked`, `credential-change` and `token-claims-change`, and RISC `account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked` and `identifier-changed`. A `session-revoked` naming a provider session ends only the sessions from it; every other event ends every session of the person. After a `token-claims-change` the person signs in again and gets the new claims.
+
+Give the receiver `client: gnap` and an ending event also calls `gnap.forget(subject)`: the rotations the client kept for that person (or provider session) are dropped, and a rotation of theirs in flight is not kept or handed back.
+
+## Lifetimes
+
+Each entry carries `createdAt` and `lastUsedAt`. A read deletes an entry older than `absoluteLifetime` or unused for `idleTimeout`, or past its own expiry (a pending grant's `transactionTtlSec`, a token's `expires_in`), and reports it absent. `lastUsedAt` is written back at most once a minute, by compare-and-set on the version read. There are no timers; each store's size bound is kept at the insert (expired entries go first, then the oldest).
+
+The session index has no idle timeout: nothing tells it when a session is used, and forgetting a live session would stop events from ending it. Its rows end at the `expiresAt` the application gives `track()`.
+
+## Rotation
+
+`rotate()` and `ensureFresh()` are single-flight per management handle: concurrent callers share one request, and a later caller with the old grant gets the kept result. The result is written by compare-and-set. When the server answers `invalid_rotation` or `invalid_continuation` for the handle just sent, the client reads its kept rotations once more and uses one another call made a moment earlier; otherwise the error is the caller's (sign in again). A grant revoked with `revoke()` or `rememberRevoked()`, or whose person was forgotten, while its rotation ran is not kept and the call fails. The kept rotations are this process's own: several processes do not share them.
+
+## Redaction
+
+A `Grant`, its `continue` and `manage` handles, a `PendingGrant`, a key provider and the index print `[redacted]` from `String()` and `util.inspect`. A `Grant` keeps its tokens in `JSON.stringify`, because an application stores grants in its own session store; seal what it stores. A `GnapError`'s `continuation` is not enumerable and is redacted. The library logs no token.
+
+## Wiping
+
+JavaScript cannot reliably wipe memory: strings are immutable and the collector moves and copies. The library zero-fills the plaintext buffers it seals and opens, and `destroy()` zero-fills a key provider's keys, as a best effort. It does not harden the process (core dumps, `mlock`); an application that wants that does it at the operating system.
