@@ -16,7 +16,7 @@ import { GnapError, type ErrorContinuation } from './errors.ts';
 import { hashEqual, interactionHash } from './hash.ts';
 import { send, type HttpAnswer, type TlsOptions } from './http.ts';
 import { signRequest } from './httpsig.ts';
-import { detachedJws } from './jwsd.ts';
+import { detachedJws, signDetachedJws } from './jwsd.ts';
 import { publicKeyObject, type ClientKey } from './keys.ts';
 import { readConfigFile, resolveConfig, isLoopback, type ResolvedConfig } from './config.ts';
 import {
@@ -351,7 +351,7 @@ export class GnapClient {
   /** Sends `url` with the access token and the key proof. */
   async call(grant: Grant, url: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<HttpAnswer> {
     const method = init.method ?? 'GET';
-    const headers = this.authorizationHeaders(grant, { method, url, ...(init.body !== undefined ? { body: init.body } : {}), ...(init.headers ? { headers: init.headers } : {}) });
+    const headers = await this.#proofHeadersAsync(method, url, init.body, grant.accessToken, init.headers);
     return send(url, { method, headers: { ...(init.headers ?? {}), ...headers }, ...(init.body !== undefined ? { body: init.body } : {}) }, this.tls(), 'protocol');
   }
 
@@ -681,7 +681,7 @@ export class GnapClient {
   async #signedJson(method: string, url: string, options: { body?: unknown; token?: string }): Promise<unknown> {
     this.#checkSameOrigin(url, 'the request URL');
     const text = options.body === undefined ? undefined : JSON.stringify(options.body);
-    const headers = this.#proofHeaders(method, url, text, options.token, text !== undefined ? { 'content-type': 'application/json' } : undefined);
+    const headers = await this.#proofHeadersAsync(method, url, text, options.token, text !== undefined ? { 'content-type': 'application/json' } : undefined);
     headers.accept = 'application/json';
     const answer = await send(url, { method, headers, ...(text !== undefined ? { body: text } : {}) }, this.tls(), 'protocol');
     return this.#read(answer);
@@ -696,6 +696,19 @@ export class GnapClient {
     } else if (this.config.key.proof === 'jwsd') {
       headers['detached-jws'] = detachedJws(this.config.key, { method, url, ...(body !== undefined ? { body } : {}), ...(token ? { token } : {}) });
     }
+    return headers;
+  }
+
+  /**
+   * {@link GnapClient.authorizationHeaders}'s headers for a request this library sends itself: the
+   * same, except that a detached JWS is made by the JOSE provider its algorithm's row names
+   * (src/jose/algorithms.ts), which for `jose` is asynchronous.
+   */
+  async #proofHeadersAsync(method: string, url: string, body: string | undefined, token: string | undefined, extra?: Record<string, string>): Promise<Record<string, string>> {
+    if (this.config.key.proof !== 'jwsd') return this.#proofHeaders(method, url, body, token, extra);
+    const headers: Record<string, string> = { ...(extra ?? {}) };
+    if (token) headers.authorization = `GNAP ${token}`;
+    headers['detached-jws'] = await signDetachedJws(this.config.key, { method, url, ...(body !== undefined ? { body } : {}), ...(token ? { token } : {}) });
     return headers;
   }
 

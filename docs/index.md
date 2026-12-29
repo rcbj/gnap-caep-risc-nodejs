@@ -13,7 +13,7 @@ A **server-side GNAP client** ([RFC 9635](https://www.rfc-editor.org/rfc/rfc9635
 - **Subject information**, including an `id_token` assertion checked against the issuer's JWKS. The audience may be the instance id or the application's identifier.
 - **CAEP and RISC** on one Shared Signals poll stream (each SET verified with one of the [signature algorithms](algorithms.md#signature-algorithms)), unless `signals` is false. The default is on, so an existing configuration keeps receiving events. The stream is authenticated with a GNAP access token and the same key proof. `signals: false` drops `ssf.read` and `ssf.manage`, does not contact a transmitter, and does not start the receiver. If those were the only rights, set `access` to a right the authorization server grants.
 
-It is TypeScript and works from JavaScript, needs no web framework, and has no runtime dependency. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/). How a GNAP application is registered there is [GNAP](https://rcbj.github.io/iya-sts/gnap.html) and [Configure a GNAP application](https://rcbj.github.io/iya-sts/configure-gnap.html).
+It is TypeScript and works from JavaScript, needs no web framework, and has one runtime dependency, [`jose`](https://github.com/panva/jose), for JOSE. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/). How a GNAP application is registered there is [GNAP](https://rcbj.github.io/iya-sts/gnap.html) and [Configure a GNAP application](https://rcbj.github.io/iya-sts/configure-gnap.html).
 
 MIT licensed. © 2026 Iya CyberSecurity Solutions, LLC.
 
