@@ -370,6 +370,15 @@ export class GnapClient {
    * spending the old management token a second time.
    */
   rotate(grant: Grant): Promise<Grant> {
+    // Still a promise when a cache cannot be read (cache_key_unavailable): it rejects, never throws.
+    try {
+      return this.#rotate(grant);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
+
+  #rotate(grant: Grant): Promise<Grant> {
     if (!grant.manage) return Promise.reject(new GnapError('protocol', 'this access token has no manage URI'));
     // The handle is a token: it names the slot only through the HMAC, never as a key itself.
     const key = `${grant.manage.uri} ${grant.manage.accessToken}`;
@@ -504,7 +513,17 @@ export class GnapClient {
    */
   async decideGrant(grant: Grant | undefined, access: AccessRequest): Promise<Decision> {
     if (!grant?.subject) return deny('the grant names no subject');
-    if (grant.continue && this.#revokedSet.has(slotKey(this.#cacheKey, `revoked\u0000${grant.continue.uri}`))) return deny('the grant was revoked');
+    if (grant.continue) {
+      // Fail closed: when the revoked list cannot be read, the grant is not taken as unrevoked.
+      let revoked: boolean;
+      try {
+        revoked = this.#revokedSet.has(slotKey(this.#cacheKey, `revoked\u0000${grant.continue.uri}`));
+      } catch (err) {
+        if (err instanceof GnapError && err.code === 'cache_key_unavailable') return deny('the cache key provider is unavailable');
+        throw err;
+      }
+      if (revoked) return deny('the grant was revoked');
+    }
     if (grant.expiresAt !== undefined && grant.expiresAt <= Date.now()) return deny("the grant's access token has expired");
     return this.decide(grant.subject, access);
   }

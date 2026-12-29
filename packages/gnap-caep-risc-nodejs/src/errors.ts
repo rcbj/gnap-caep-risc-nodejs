@@ -8,8 +8,10 @@
  * - `validation`: a check on a callback, a token, or a subject failed (hash, audience, time, origin).
  * - `signature`: a key proof or a token's signature does not verify, or uses an algorithm this client refuses.
  * - `ssf`: the Shared Signals transmitter could not be found, or its stream created or polled.
+ * - `cache_key_unavailable`: the cache key provider threw or answered a promise, so a cache could not
+ *   be read or written. Nothing was deleted and nothing was accepted; retry once the provider is back.
  */
-export type GnapErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'ssf';
+export type GnapErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'ssf' | 'cache_key_unavailable';
 
 /** A continuation the authorization server returned with an error, usually `too_fast`. */
 export interface ErrorContinuation {

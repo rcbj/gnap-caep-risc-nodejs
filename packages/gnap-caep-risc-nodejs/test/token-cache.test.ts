@@ -11,7 +11,7 @@ import { inspect } from 'node:util';
 import { after, before, describe, it } from 'node:test';
 import {
   cacheAad, GnapClient, GnapError, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
-  sealEntry, slotKey, StaticCacheKeyProvider, type Grant, type SessionIndex, type TrackedSession,
+  sealEntry, slotKey, StaticCacheKeyProvider, type CacheKeyProvider, type Grant, type SessionIndex, type TrackedSession,
 } from '../src/index.ts';
 import { SealedMemoryCache, type StoredEntry } from '../src/cache.ts';
 import { startStub, stubConfig, together, type Stub } from './concurrency-stub.ts';
@@ -24,6 +24,30 @@ async function signIn(stub: Stub, gnap: GnapClient, sub: string): Promise<Grant>
   const started = await gnap.requestGrant();
   assert.ok('pending' in started);
   return (await gnap.finishRedirect(stub.finishFor(started.redirectUrl, sub), { allowedIds: [started.pending.id] })).grant;
+}
+
+/** A provider that fails on one method (or answers a promise) while `fail` names it. */
+function switchable(): { provider: CacheKeyProvider; fail: 'byId' | 'indexKey' | 'current' | 'promise' | 'all' | undefined } {
+  const real = new RandomCacheKeyProvider();
+  const state: { provider: CacheKeyProvider; fail: 'byId' | 'indexKey' | 'current' | 'promise' | 'all' | undefined } = {
+    fail: undefined,
+    provider: {
+      current: () => {
+        if (state.fail === 'current' || state.fail === 'all') throw new Error('KMS outage, region x, key arn:secret');
+        return real.current();
+      },
+      byId: (kid: string) => {
+        if (state.fail === 'byId' || state.fail === 'all') throw new Error('KMS outage, region x, key arn:secret');
+        if (state.fail === 'promise') return Promise.reject(new Error('KMS outage')) as never;
+        return real.byId(kid);
+      },
+      indexKey: () => {
+        if (state.fail === 'indexKey' || state.fail === 'all') throw new Error('KMS outage, region x, key arn:secret');
+        return real.indexKey();
+      },
+    },
+  };
+  return state;
 }
 
 function noSecretIn(text: string, secrets: string[]): void {
@@ -179,26 +203,44 @@ describe('token cache: the sealed memory store', () => {
     assert.equal(backing.size, 0, 'a malformed envelope deletes');
   });
 
-  it('keeps the entry when the key provider throws, and finds it once the provider works again', () => {
-    const real = new RandomCacheKeyProvider();
-    let failing = true;
-    const flaky = {
-      current: () => real.current(),
-      indexKey: () => real.indexKey(),
-      byId: (kid: string) => {
-        if (failing) {
-          failing = false;
-          throw new Error('KMS unavailable');
-        }
-        return real.byId(kid);
-      },
-    };
+  it('a failing key provider throws cache_key_unavailable, deletes nothing, and the entry is found after recovery', () => {
+    const toggle = switchable();
     const backing = new Map<string, StoredEntry>();
-    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing, cacheKeyProvider: flaky });
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, backing, cacheKeyProvider: toggle.provider });
     cache.set('a', 'A');
-    assert.equal(cache.get('a'), undefined, 'a miss for that read');
-    assert.equal(backing.size, 1, 'the entry is kept');
-    assert.equal(cache.get('a')?.value, 'A');
+    for (const failing of ['byId', 'indexKey', 'current', 'promise'] as const) {
+      toggle.fail = failing;
+      const err = (() => {
+        try {
+          if (failing === 'current') cache.set('b', 'B');
+          else cache.get('a');
+        } catch (caught) {
+          return caught;
+        }
+        return undefined;
+      })();
+      assert.ok(err instanceof GnapError, failing);
+      assert.equal(err.code, 'cache_key_unavailable');
+      assert.equal(err.message, 'the cache key provider is unavailable', 'no provider detail');
+      assert.ok(!String(err.stack).includes('KMS'), 'no provider detail in the stack text');
+      assert.equal(backing.size, 1, `${failing}: nothing deleted, nothing written`);
+      toggle.fail = undefined;
+      assert.equal(cache.get('a')?.value, 'A', `${failing}: found again after recovery`);
+    }
+  });
+
+  it('the session index throws cache_key_unavailable on a failing provider and keeps its rows', () => {
+    const toggle = switchable();
+    const index = new MemorySessionIndex({ cacheKeyProvider: toggle.provider });
+    index.add({ localId: 'L1', person: 'p1' });
+    for (const failing of ['byId', 'indexKey', 'current'] as const) {
+      toggle.fail = failing;
+      assert.throws(() => (failing === 'current' ? index.add({ localId: 'L2', person: 'p2' }) : index.byPerson('p1')),
+        (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
+      toggle.fail = undefined;
+      assert.deepEqual(index.byPerson('p1'), ['L1']);
+      assert.equal(index.size, 1);
+    }
   });
 
   it('keeps an entry under a key id this store does not know: another process may know it', () => {
@@ -415,6 +457,28 @@ describe('token cache: the client', { concurrency: 1 }, () => {
       for (const text of [JSON.stringify(done), inspect(done, { depth: 9, showHidden: true }), String(done.grant)]) noSecretIn(text, [nonce]);
       await assert.rejects(gnap.finishRedirect(stub.finishFor(started.redirectUrl, `id-${round}`), { allowedIds: [nonce] }), /this browser|already used/);
     }
+  });
+
+  it('fails closed on a failing key provider: a finish is refused, and after recovery a replay is still refused', async () => {
+    const toggle = switchable();
+    const gnap = clientOf(stub, { cacheKeyProvider: toggle.provider });
+    const started = await gnap.requestGrant();
+    assert.ok('pending' in started);
+    const query = stub.finishFor(started.redirectUrl, 'closed');
+    const done = await gnap.finishRedirect(query, { allowedIds: [started.pending.id] });
+    const second = await gnap.requestGrant();
+    assert.ok('pending' in second);
+    toggle.fail = 'all';
+    await assert.rejects(gnap.finishRedirect(query, { allowedIds: [started.pending.id] }), (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
+    await assert.rejects(gnap.finishRedirect(stub.finishFor(second.redirectUrl, 'held'), { allowedIds: [second.pending.id] }), (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
+    const decision = await gnap.decideGrant(done.grant, { action: 'read', resourceType: 'r', resourceId: '1' });
+    assert.equal(decision.isPermit(), false);
+    assert.equal(decision.why, 'the cache key provider is unavailable', 'the revoked list is not skipped');
+    await assert.rejects(gnap.rotate({ ...done.grant, expiresAt: Date.now() + 1000 }), (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
+    toggle.fail = undefined;
+    await assert.rejects(gnap.finishRedirect(query, { allowedIds: [started.pending.id] }), /already used/);
+    const late = await gnap.finishRedirect(stub.finishFor(second.redirectUrl, 'held'), { allowedIds: [second.pending.id] });
+    assert.match(late.grant.accessToken, /^user-held-/, 'the pending grant was kept through the outage');
   });
 
   it('a revocation while a rotation is in flight: the rotation is not kept and not handed back', async () => {

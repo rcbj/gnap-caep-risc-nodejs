@@ -144,8 +144,8 @@ export class MemorySessionIndex implements SessionIndex {
         continue;
       }
       const opened = openEntryResult(this.#key, NAMESPACE, slot, row.envelope);
-      // Only a row that does not authenticate is dropped; an unknown key or a provider error is a
-      // miss for this lookup, and the row stays.
+      // Only a row that does not authenticate is dropped; an unknown key id is a miss for this
+      // lookup, and the row stays. A provider error throws (cache_key_unavailable) and drops nothing.
       if (opened.kind === 'invalid') this.#drop(slot);
       if (opened.kind !== 'ok') continue;
       out.push(opened.plain.toString('utf8'));

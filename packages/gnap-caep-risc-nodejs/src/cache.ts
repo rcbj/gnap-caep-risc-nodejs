@@ -13,6 +13,7 @@
 // Buffer this module owns is zero-filled by destroy() as a best effort, and that is all it claims.
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { GnapError } from './errors.ts';
 
 const AAD_LABEL = 'iya-token-cache/v1';
 const REDACTED = '[redacted]';
@@ -126,12 +127,32 @@ export class StaticCacheKeyProvider implements CacheKeyProvider {
 }
 
 /**
+ * Calls the key provider. A provider that throws, or answers a promise (these stores are synchronous),
+ * is reported as a `cache_key_unavailable` {@link GnapError} whose message says nothing about the
+ * provider. The caller deletes nothing and accepts nothing on it.
+ */
+function fromProvider<T>(call: () => T): T {
+  let answer: T;
+  try {
+    answer = call();
+  } catch {
+    throw new GnapError('cache_key_unavailable', 'the cache key provider is unavailable');
+  }
+  if (answer && typeof (answer as { then?: unknown }).then === 'function') {
+    // A rejected promise must not go unhandled.
+    void Promise.resolve(answer).catch(() => undefined);
+    throw new GnapError('cache_key_unavailable', 'the cache key provider is unavailable');
+  }
+  return answer;
+}
+
+/**
  * The slot that names `id`: base64url(HMAC-SHA-256(indexKey, id)), or base64url(SHA-256(id)) when
  * there is no provider.
  */
 export function slotKey(provider: CacheKeyProvider | undefined, id: string): string {
   if (!provider) return createHash('sha256').update(id, 'utf8').digest('base64url');
-  return createHmac('sha256', provider.indexKey()).update(id, 'utf8').digest('base64url');
+  return createHmac('sha256', fromProvider(() => provider.indexKey())).update(id, 'utf8').digest('base64url');
 }
 
 function lengthPrefixed(parts: string[]): Buffer {
@@ -152,7 +173,7 @@ export function cacheAad(namespace: string, slot: string, kid: string): Buffer {
 
 /** Seals `plaintext` for one slot of one namespace. */
 export function sealEntry(provider: CacheKeyProvider, namespace: string, slot: string, plaintext: Uint8Array): CacheEnvelope {
-  const { kid, key } = provider.current();
+  const { kid, key } = fromProvider(() => provider.current());
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, nonce);
   cipher.setAAD(cacheAad(namespace, slot, kid));
@@ -163,14 +184,13 @@ export function sealEntry(provider: CacheKeyProvider, namespace: string, slot: s
 /**
  * What opening an entry came to. Only `invalid` (not an envelope, or the tag does not authenticate)
  * means the entry is bad and may be deleted. `unknown-kid` (another process may already hold that key,
- * during a rolling rotation) and `provider-error` (the key provider threw: a KMS outage) are misses
- * for this read only, and the entry is kept.
+ * during a rolling rotation) is a miss for this read only, and the entry is kept. A key provider that
+ * throws is not a result: a `cache_key_unavailable` {@link GnapError} is thrown, and nothing is deleted.
  */
 export type OpenResult =
   | { kind: 'ok'; plain: Buffer }
   | { kind: 'invalid' }
-  | { kind: 'unknown-kid' }
-  | { kind: 'provider-error' };
+  | { kind: 'unknown-kid' };
 
 /** Opens an entry and says why when it does not open. */
 export function openEntryResult(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown): OpenResult {
@@ -180,12 +200,7 @@ export function openEntryResult(provider: CacheKeyProvider, namespace: string, s
   const nonce = Buffer.from(env.nonce, 'base64url');
   const ct = Buffer.from(env.ct, 'base64url');
   if (nonce.length !== 12 || ct.length < 16) return { kind: 'invalid' };
-  let key: Uint8Array | undefined;
-  try {
-    key = provider.byId(env.kid);
-  } catch {
-    return { kind: 'provider-error' };
-  }
+  const key = fromProvider(() => provider.byId(env.kid!));
   if (!key) return { kind: 'unknown-kid' };
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, nonce);
@@ -312,7 +327,7 @@ export class SealedMemoryCache<T> {
     return false;
   }
 
-  /** The value, or why there is none: `bad` may be deleted, `miss` is kept (unknown key, provider error). */
+  /** The value, or why there is none: `bad` may be deleted, `miss` (unknown key id) is kept. A provider error throws. */
   #open(slot: string, entry: StoredEntry): { value: T } | 'bad' | 'miss' {
     const opened = openEntryResult(this.#provider, this.#namespace, slot, entry.envelope);
     if (opened.kind === 'invalid') return 'bad';
