@@ -22,7 +22,7 @@ import { trimTrailingSlashes } from '../text.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
 import { HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, type SessionIndex, type TrackedSession } from './session-index.ts';
-import type { CacheKeyProvider } from '../cache.ts';
+import { wholeSecond, type CacheKeyProvider } from '../cache.ts';
 
 const POLL_METHOD = 'urn:ietf:rfc:8936';
 
@@ -694,7 +694,7 @@ export class SignalsReceiver {
       missed = err as Redeliver;
       sessions = found;
     }
-    if (notAfter !== undefined) sessions = sessions.filter((id) => (this.#trackedAt.get(id) ?? -Infinity) <= notAfter);
+    if (notAfter !== undefined) sessions = sessions.filter((id) => wholeSecond(this.#trackedAt.get(id) ?? -Infinity) <= notAfter);
     const ending = this.#options.endOn.includes(type);
     if (ending && this.#options.client) {
       // Before the application ends its sessions: a rotation of theirs in flight is not kept. Only a

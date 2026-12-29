@@ -452,7 +452,8 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.deepEqual(rows.byPerson('urn:uuid:uma'), ['L-new'], 'the sign-in after the event survives');
   });
 
-  for (const [skew, expected] of [[undefined, ['L-30s', 'L-old']], [0, ['L-old']]] as const) {
+  // L-same is tracked in the iat's own second, 999 ms after it: at the iat, once rounded to whole seconds.
+  for (const [skew, expected] of [[undefined, ['L-30s', 'L-old', 'L-same']], [0, ['L-old', 'L-same']]] as const) {
     it(`a retried event ends sessions tracked up to retryClockSkewMs after its iat (${skew ?? 'default 60000'})`, async () => {
       let clock = 6_000_000_000_000;
       let failing = true;
@@ -491,6 +492,8 @@ describe('the receiver ends exactly the sessions an event names, through a share
       assert.ok(jti in stub.errs, 'refused, and kept on the retry list');
       clock = iat * 1000 + 30_000;
       await receiver.track(session('L-30s', 'vera', 'IDP-V1'));
+      clock = iat * 1000 + 999;
+      await receiver.track(session('L-same', 'vera', 'IDP-V3'));
       clock = iat * 1000 + 90_000;
       await receiver.track(session('L-90s', 'vera', 'IDP-V2'));
       failing = false;

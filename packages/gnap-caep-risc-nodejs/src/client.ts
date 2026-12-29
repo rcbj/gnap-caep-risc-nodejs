@@ -476,7 +476,7 @@ export class GnapClient {
    * Only a CAEP session-revoked (`eventType`) is narrowed to the provider session it names; any other
    * event, or no `eventType`, matches the person by subject and email, and a provider session only
    * when the subject names nobody else. With `notAfter` (epoch milliseconds: an event applied again
-   * later) only the rotations kept at or before it are dropped, and a rotation started since is left
+   * later) only the rotations kept at or before it, their time rounded down to whole seconds, are dropped, and a rotation started since is left
    * alone, so a sign-in after the event keeps its grant.
    */
   forget(subject: SubjectRef, eventType?: string, notAfter?: number): void {

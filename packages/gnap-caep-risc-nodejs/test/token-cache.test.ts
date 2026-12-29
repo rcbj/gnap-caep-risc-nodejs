@@ -647,6 +647,17 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     assert.ok(![...stub.subjects].some((one) => one.includes('not-tracked')), 'no Add Subject for a session that was never tracked');
   });
 
+  it('deleteTagged with a bound rounds an entry\'s time down to whole seconds, as an iat is', () => {
+    let now = 7_000_000_000_500;
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, now: () => now });
+    cache.set('same-second', 'S', undefined, ['tag']);
+    now = 7_000_000_001_000;
+    cache.set('next-second', 'N', undefined, ['tag']);
+    assert.equal(cache.deleteTagged('tag', 7_000_000_000_000), 1);
+    assert.equal(cache.get('same-second'), undefined, 'created 500 ms into the bound\'s second: at it');
+    assert.equal(cache.get('next-second')?.value, 'N');
+  });
+
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {
     for (let round = 0; round < 5; round += 1) {
       const gnap = clientOf(stub);

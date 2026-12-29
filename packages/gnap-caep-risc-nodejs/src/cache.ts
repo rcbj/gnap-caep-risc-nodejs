@@ -542,7 +542,7 @@ export class SealedMemoryCache<T> {
   deleteTagged(tag: string, notAfter?: number): number {
     let count = 0;
     for (const [slot, entry] of this.#map) {
-      if (entry.tags?.includes(tag) && (notAfter === undefined || entry.createdAt <= notAfter)) {
+      if (entry.tags?.includes(tag) && (notAfter === undefined || wholeSecond(entry.createdAt) <= notAfter)) {
         this.#map.delete(slot);
         count += 1;
       }
@@ -575,6 +575,14 @@ export class SealedMemoryCache<T> {
       if (read) yield { value: read.value, createdAt: read.entry.createdAt };
     }
   }
+}
+
+/**
+ * A time rounded down to whole seconds, in milliseconds. A SET's `iat` is in whole seconds, so a time
+ * compared with a bound made from it is rounded first: an entry from the iat's own second is at it.
+ */
+export function wholeSecond(ms: number): number {
+  return Math.floor(ms / 1000) * 1000;
 }
 
 /** Gives a token-carrying object a redacted `toString` and `util.inspect`. JSON is left as it is. */

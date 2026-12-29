@@ -2,7 +2,7 @@
 // A Shared Signals event names the provider's view — a person by their subject, a session by the
 // provider's session id (the ID token `sid`) — and this index turns that into local sessions to end.
 
-import { EndHeap, openEntryResult, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
+import { EndHeap, wholeSecond, openEntryResult, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
 import { GnapError } from '../errors.ts';
 
 /** What one of the application's sessions is known by. */
@@ -256,7 +256,7 @@ export class MemorySessionIndex implements SessionIndex {
         this.#drop(slot);
         continue;
       }
-      if (notAfter !== undefined && row.createdAt > notAfter) continue;
+      if (notAfter !== undefined && wholeSecond(row.createdAt) > notAfter) continue;
       // A provider error throws (cache_key_unavailable) and drops nothing.
       const opened = openEntryResult(this.#key, NAMESPACE, slot, row.envelope);
       // Only a row that does not authenticate is dropped. An unknown key id keeps the row (another
