@@ -9,7 +9,8 @@ import type { AddressInfo } from 'node:net';
 import type { IncomingMessage } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import { GnapClient, GnapError, JwsSigningKey, SIGNING_ALGS, createSelfSignedKeyPair, interactionHash, loadClientKey, publicKeyObject, type KeyProof } from '../src/index.ts';
-import { verifySignatureBytes, type Jwk } from '../src/ssf/jws.ts';
+import type { Jwk } from '../src/ssf/jws.ts';
+import { verifySignatureBytes } from './verify-bytes.ts';
 
 const idKeys = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const idJwk = { ...idKeys.publicKey.export({ format: 'jwk' }), kid: 'id1', alg: 'RS256', use: 'sig' };
