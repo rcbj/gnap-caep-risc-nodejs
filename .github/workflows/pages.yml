@@ -105,7 +105,7 @@ jobs:
         with:
           node-version: '24.22.1'
 
-      # This library has no runtime dependencies. TypeDoc type-checks the workspace, so the workspace
+      # The library has one runtime dependency, jose. TypeDoc type-checks the workspace, so the workspace
       # is installed first.
       - name: Install the workspace
         run: npm ci --no-audit --no-fund

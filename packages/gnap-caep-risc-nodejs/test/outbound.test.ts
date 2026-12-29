@@ -1,6 +1,6 @@
 // What this client signs, with every algorithm iya-sts accepts (sig-interop-vectors/OUTBOUND_SPEC.md):
 // the GNAP key proofs (RFC 9421 HTTP message signatures and RFC 9635 detached JWS). Each algorithm signs
-// a grant request both ways and the library's own verifier (ssf/jws.ts) accepts it; the key loader
+// a grant request both ways and a verifier of its own (test/verify-bytes.ts) accepts it; the key loader
 // takes the algorithm from the key and refuses keys that cannot sign. iya-sts refuses post-quantum
 // GNAP key proofs until rcbj/iya-sts#2709: those are expected to fail there, linked to that issue.
 //
@@ -15,8 +15,9 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { GNAP_PENDING_ALGS, JwsSigningKey, SIGNING_ALGS, loadClientKey, publicKeyObject } from '../src/index.ts';
 import { signRequest } from '../src/httpsig.ts';
-import { detachedJws } from '../src/jwsd.ts';
-import { verifySignatureBytes, type Jwk } from '../src/ssf/jws.ts';
+import { detachedJws, signDetachedJws } from '../src/jwsd.ts';
+import type { Jwk } from '../src/ssf/jws.ts';
+import { verifySignatureBytes } from './verify-bytes.ts';
 
 /** A 1024-bit RSA key, committed as a fixture: the library must refuse it (and nothing here makes one). */
 const WEAK_RSA_PEM = readFileSync(new URL('./fixtures/weak-rsa-1024.pem', import.meta.url), 'utf8');
@@ -49,7 +50,7 @@ describe('GNAP key proofs', () => {
   });
 
   for (const alg of IYA_STS_ASYMMETRIC) {
-    it(`signs an httpsig and a jwsd grant request with ${alg}`, () => {
+    it(`signs an httpsig and a jwsd grant request with ${alg}`, async () => {
       const { privateJwk } = JwsSigningKey.generate(alg);
       const rsa = /^(RS|PS)/.test(alg);
       for (const proof of ['httpsig', 'jwsd'] as const) {
@@ -83,6 +84,12 @@ describe('GNAP key proofs', () => {
           assert.equal(header.alg, alg);
           assert.equal(header.typ, 'gnap-binding-jwsd');
           assert.equal(verifySignatureBytes(alg, jwk, Buffer.from(`${h}.${p}`, 'ascii'), Buffer.from(s!, 'base64url')), true);
+          // The same proof from the JOSE provider the algorithm's row names (jose, or this library's).
+          const fromProvider = await signDetachedJws(key, { method: 'POST', url: TARGET, body, created: header.created as number });
+          const [h2, p2, s2] = fromProvider.split('.');
+          assert.equal(h2, h);
+          assert.equal(p2, p);
+          assert.equal(verifySignatureBytes(alg, jwk, Buffer.from(`${h2}.${p2}`, 'ascii'), Buffer.from(s2!, 'base64url')), true);
           artifact(`gnap--jwsd--${alg}`, {
             kind: 'gnap', alg, proof, method: 'POST', target_uri: TARGET,
             headers: { ...headers, host: 'as.example.test', 'detached-jws': jws }, body, client_key: clientKey, expect: 'accepted',

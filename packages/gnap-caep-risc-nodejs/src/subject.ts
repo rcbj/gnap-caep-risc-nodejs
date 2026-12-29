@@ -73,7 +73,7 @@ export async function personFrom(subject: unknown, check: SubjectCheck): Promise
   let iss = typeof issSub?.iss === 'string' ? issSub.iss : undefined;
   let verified = false;
   if (idToken && typeof idToken.value === 'string') {
-    const { payload } = verifyCompactJws(idToken.value, await check.keys());
+    const { payload } = await verifyCompactJws(idToken.value, await check.keys());
     if (payload.iss !== check.idTokenIssuer) {
       throw new GnapError('validation', `the id_token was issued by ${String(payload.iss)}, not ${check.idTokenIssuer}`);
     }

@@ -94,7 +94,7 @@ const done = await gnap.finishRedirect(query, { allowedIds });
 
 The continuation is `POST` to `continue.uri` with `Authorization: GNAP` and the key proof, body `{ "interact_ref": "…" }`. iya-sts may answer `too_fast` and include a new continuation. The client waits out `continue.wait` (what is left of it, since the person already spent some of it at the provider), bounded by `maxWaitSec` (30). A zero wait is retried only twice. A `continue` or `manage` URI on another origin, or one with user information (`user:password@`), is refused before anything is fetched.
 
-The subject `id_token` is checked with `node:crypto`: issuer, `exp` / `nbf` / `iat` within `clockToleranceSec`, signature, and audience. iya-sts puts the **instance id** in the audience. This client also accepts the application identifier. HMAC and `none` are refused. If `iss_sub.sub` and the token's `sub` differ, the grant is refused.
+The subject `id_token` is checked with `jose`, or for the algorithms `jose` does not support with `node:crypto` ([Signature algorithms](https://rcbj.github.io/gnap-caep-risc-nodejs/algorithms.html)): issuer, `exp` / `nbf` / `iat` within `clockToleranceSec`, signature, and audience. iya-sts puts the **instance id** in the audience. This client also accepts the application identifier. HMAC and `none` are refused. If `iss_sub.sub` and the token's `sub` differ, the grant is refused.
 
 A push finish is `finishPush` on the JSON body the authorization server posts. There is no cookie; the hash is the authenticator. The demo's route is `POST /gnap/push`. The demo itself uses redirect.
 

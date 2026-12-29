@@ -433,10 +433,10 @@ export class SignalsReceiver {
   async #handle(jti: string, token: string): Promise<void> {
     let verified;
     try {
-      verified = verifyCompactJws(token, await this.#jwks());
+      verified = await verifyCompactJws(token, await this.#jwks());
     } catch (err) {
       if (!(err instanceof GnapError) || !/publishes no|signing key|does not verify/.test(err.message)) throw err;
-      verified = verifyCompactJws(token, await this.#jwks(true));
+      verified = await verifyCompactJws(token, await this.#jwks(true));
     }
     const { header, payload } = verified;
     if (header.typ !== undefined && String(header.typ).toLowerCase() !== 'secevent+jwt') {
