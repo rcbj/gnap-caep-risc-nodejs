@@ -7,7 +7,9 @@
 // namespace, its slot and its key id. Every slot is an HMAC-SHA-256 of what names it, so no session
 // id, subject, email, provider session id or token is ever a map key. The default key is 32 random
 // bytes made when the store is built and held only in this process's memory; nothing has to be
-// configured for it. An entry that does not open is deleted and reported as absent, never thrown.
+// configured for it. An entry that does not authenticate, or is not an envelope, is deleted and
+// reported as absent. One under a key id this process does not hold is kept and reported as a miss,
+// and a key provider that fails raises a cache_key_unavailable GnapError; neither deletes anything.
 //
 // JavaScript cannot reliably wipe memory: strings are immutable and the collector copies. A key
 // Buffer this module owns is zero-filled by destroy() as a best effort, and that is all it claims.
@@ -536,11 +538,11 @@ export class SealedMemoryCache<T> {
     return true;
   }
 
-  /** Deletes every entry carrying `tag`, from the metadata alone. */
-  deleteTagged(tag: string): number {
+  /** Deletes every entry carrying `tag` (and, with `notAfter`, created at or before it), from the metadata alone. */
+  deleteTagged(tag: string, notAfter?: number): number {
     let count = 0;
     for (const [slot, entry] of this.#map) {
-      if (entry.tags?.includes(tag)) {
+      if (entry.tags?.includes(tag) && (notAfter === undefined || entry.createdAt <= notAfter)) {
         this.#map.delete(slot);
         count += 1;
       }

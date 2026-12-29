@@ -329,12 +329,13 @@ describe('the receiver ends exactly the sessions an event names, through a share
     const a = make(indexA, endedA);
     const b = make(indexB, endedB);
     await a.track(session('L-k2', 'alice', 'IDP-K2'));
+    await b.track(session('L-k1', 'alice', 'IDP-K1'));
     await b.start();
     const jti = deliver(stub, EVENT.accountDisabled, { ...alice, iss: stub.url });
     await b.pollOnce();
     await b.pollOnce();
     b.stop();
-    assert.deepEqual(endedB, []);
+    assert.deepEqual(endedB, [['L-k1']], 'the row that opens is still ended');
     assert.ok(!stub.acked.includes(jti), 'not acknowledged by the process that could not read the row');
     assert.ok(!(jti in stub.errs), 'and not refused either, which would drop it');
     assert.ok(stub.queue.has(jti), 'so it is delivered again');
@@ -346,6 +347,146 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.deepEqual(endedA, [['L-k2']]);
     assert.ok(stub.acked.includes(jti));
     assert.equal(indexA.size, 0);
+  });
+
+  it('leaves a failed SET for redelivery within the retry window, then refuses it and retries its events at every poll', async () => {
+    let clock = 1_000_000;
+    let failing = true;
+    let removals = 0;
+    const removed: string[] = [];
+    const rows = new MemorySessionIndex();
+    const flaky = {
+      add: (one: Parameters<MemorySessionIndex['add']>[0]) => rows.add(one),
+      remove: (id: string) => {
+        if (failing) throw new Error('store down');
+        removals += 1;
+        removed.push(id);
+        rows.remove(id);
+      },
+      byPerson: (p: string) => rows.byPerson(p),
+      byEmail: (e: string) => rows.byEmail(e),
+      byIdpSession: (i: string) => rows.byIdpSession(i),
+    };
+    const lines: string[] = [];
+    const log = { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } };
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: flaky,
+      cacheKeyProvider: new RandomCacheKeyProvider(), onEndSessions: () => undefined, pollIntervalMs: 60_000, log,
+      retryWindowMs: 60_000, retryListSize: 2, now: () => clock,
+    });
+    await receiver.track(session('L-r1', 'rita', 'IDP-R1'));
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountPurged, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:rita' });
+    for (let poll = 0; poll < 8; poll += 1) {
+      clock += 5_000;
+      await receiver.pollOnce();
+    }
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs) && stub.queue.has(jti), 'within the window: not acknowledged and not refused, however often it comes');
+    clock += 60_000;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(jti in stub.errs, 'after the window it is refused');
+    assert.ok(!stub.acked.includes(jti));
+    assert.equal(stub.queue.has(jti), false);
+    assert.equal(removals, 0);
+    // Two more SETs refused the same way fill the list of two: the oldest is dropped, and logged.
+    await receiver.track(session('L-r2', 'rose', 'IDP-R2'));
+    await receiver.track(session('L-r3', 'ruth', 'IDP-R3'));
+    deliver(stub, EVENT.accountPurged, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:rose' });
+    deliver(stub, EVENT.accountPurged, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ruth' });
+    await receiver.pollOnce();
+    clock += 120_000;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.equal(lines.filter((line) => /could not be applied/.test(line)).length, 3, 'one line per SET');
+    assert.equal(lines.filter((line) => /is full/.test(line)).length, 1);
+    assert.ok(lines.every((line) => !line.includes(jti) && !line.includes('rita') && !line.includes('L-r')), 'the lines name nothing');
+    failing = false;
+    await receiver.pollOnce();
+    assert.equal(removals, 2, 'the two events still on the list were applied again at the start of the poll');
+    assert.deepEqual(removed.sort(), ['L-r2', 'L-r3'], 'the dropped one was not');
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.equal(removals, 2, 'and they left the list');
+  });
+
+  it('an event applied again from the retry list ends only the sessions from at or before its iat', async () => {
+    let clock = 5_000_000_000_000;
+    let failing = true;
+    const removed: string[] = [];
+    const rows = new MemorySessionIndex({ now: () => clock });
+    const flaky = {
+      add: (one: Parameters<MemorySessionIndex['add']>[0]) => rows.add(one),
+      remove: (id: string) => {
+        if (failing) throw new Error('store down');
+        removed.push(id);
+        rows.remove(id);
+      },
+      byPerson: (p: string, notAfter?: number) => rows.byPerson(p, notAfter),
+      byEmail: (e: string, notAfter?: number) => rows.byEmail(e, notAfter),
+      byIdpSession: (i: string, notAfter?: number) => rows.byIdpSession(i, notAfter),
+    };
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: flaky,
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, retryWindowMs: 60_000, now: () => clock,
+    });
+    await receiver.track(session('L-old', 'uma', 'IDP-U1'));
+    await receiver.start();
+    const jti = randomUUID();
+    stub.queue.set(jti, jws({
+      iss: stub.url, aud: 'my-app', jti, iat: (clock + 1000) / 1000,
+      sub_id: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:uma' }, events: { [EVENT.accountDisabled]: { event_timestamp: 1 } },
+    }));
+    clock += 2000;
+    await receiver.pollOnce();
+    clock += 120_000;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(jti in stub.errs, 'refused, and kept on the retry list');
+    clock += 10_000;
+    await receiver.track(session('L-new', 'uma', 'IDP-U2'));
+    failing = false;
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(removed, ['L-old']);
+    assert.deepEqual(rows.byPerson('urn:uuid:uma'), ['L-new'], 'the sign-in after the event survives');
+  });
+
+  it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
+    let failing = true;
+    const rows = new MemorySessionIndex();
+    const flaky = {
+      add: (one: Parameters<MemorySessionIndex['add']>[0]) => rows.add(one),
+      remove: (id: string) => {
+        if (failing) throw new Error('store down');
+        rows.remove(id);
+      },
+      byPerson: (p: string) => rows.byPerson(p),
+      byEmail: (e: string) => rows.byEmail(e),
+      byIdpSession: (i: string) => rows.byIdpSession(i),
+    };
+    const seen: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: flaky,
+      cacheKeyProvider: new RandomCacheKeyProvider(), onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet,
+    });
+    receiver.on('*', (event) => { seen.push(event.type); });
+    await receiver.track(session('L-t', 'tess', 'IDP-T'));
+    await receiver.start();
+    const jti = randomUUID();
+    const subject = { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:tess' };
+    stub.queue.set(jti, jws({
+      iss: stub.url, aud: 'my-app', jti, iat: Math.floor(Date.now() / 1000), sub_id: subject,
+      events: { [EVENT.assuranceLevelChange]: { event_timestamp: 1 }, [EVENT.accountDisabled]: { event_timestamp: 1 } },
+    }));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    failing = false;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(seen, [EVENT.assuranceLevelChange, EVENT.accountDisabled], 'each event\'s handlers ran once');
+    assert.ok(stub.acked.includes(jti));
   });
 
   it('leaves a SET unacknowledged when a store call fails, and acknowledges a redelivery of a handled one without acting twice', async () => {

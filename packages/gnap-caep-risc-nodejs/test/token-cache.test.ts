@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { inspect } from 'node:util';
 import { after, before, describe, it } from 'node:test';
 import {
-  cacheAad, EVENT, GnapClient, GnapError, PUSH_FINISH_PARAM, SignalsReceiver, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
+  cacheAad, EVENT, GnapClient, GnapError, PUSH_FINISH_PARAM, SessionLookupMiss, SignalsReceiver, HashedSessionIndex, MemorySessionIndex, openEntry, RandomCacheKeyProvider,
   sealEntry, slotKey, StaticCacheKeyProvider, type CacheKeyProvider, type Grant, type SessionIndex, type TrackedSession,
 } from '../src/index.ts';
 import { SealedMemoryCache, type StoredEntry } from '../src/cache.ts';
@@ -444,6 +444,18 @@ describe('token cache: the session index', () => {
     assert.deepEqual(evicted, ['L1']);
   });
 
+  it('seals a row before it drops the old one or evicts anything, so a failing key provider changes nothing', () => {
+    const toggle = switchable();
+    const index = new MemorySessionIndex({ max: 1, cacheKeyProvider: toggle.provider });
+    index.add(s('L', 'alice'));
+    toggle.fail = 'current';
+    assert.throws(() => index.add(s('L', 'bob')), (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
+    assert.throws(() => index.add(s('M', 'carol')), (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
+    toggle.fail = undefined;
+    assert.equal(index.size, 1);
+    assert.deepEqual(index.byPerson('alice'), ['L'], 'the old row of L is still there, and nothing was evicted');
+  });
+
   it('reports a row it cannot read rather than answering fewer sessions; the process with the key finds it', () => {
     const k1 = randomBytes(32);
     const k2 = randomBytes(32);
@@ -452,7 +464,8 @@ describe('token cache: the session index', () => {
     const b = new MemorySessionIndex({ sharedWith: a, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
     b.add(s('under-k1', 'alice'));
     a.add(s('under-k2', 'alice', 'idp-2'));
-    for (const lookup of [() => b.byPerson('alice'), () => b.byEmail('alice@example.com'), () => b.byIdpSession('idp-2')]) {
+    assert.throws(() => b.byPerson('alice'), (err: unknown) => err instanceof SessionLookupMiss && err.code === 'cache_key_unavailable' && err.found.join() === 'under-k1', 'the rows that open are still handed back');
+    for (const lookup of [() => b.byEmail('alice@example.com'), () => b.byIdpSession('idp-2')]) {
       assert.throws(lookup, (err: unknown) => err instanceof GnapError && err.code === 'cache_key_unavailable');
     }
     assert.equal(a.size, 2, 'nothing was dropped');
@@ -590,12 +603,16 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     const kept = await gnap.ensureFresh(expiring);
     assert.equal((await gnap.ensureFresh(expiring)).accessToken, kept.accessToken, 'the rotation is kept');
     let during: string | undefined;
+    let rowsDuring: string[] | undefined;
     const errors: string[] = [];
+    const index = new MemorySessionIndex();
     const receiver = new SignalsReceiver({
       transmitter: stub.base, headers: () => ({ authorization: 'GNAP client-1' }), client: gnap, pollIntervalMs: 60_000,
+      sessionIndex: index,
       log: { info() {}, warn() {}, error: (line: string) => { errors.push(line); } },
       onEndSessions: async () => {
-        // By the time the application is told, the kept rotation is already gone.
+        // By the time the application is told, the library's own removals are done: the kept rotation and the index row.
+        rowsDuring = index.byPerson('callback-throws');
         during = (await gnap.ensureFresh(expiring)).accessToken;
         throw new Error('the session store is down');
       },
@@ -608,8 +625,26 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     receiver.stop();
     assert.ok(during, 'onEndSessions was called');
     assert.notEqual(during, kept.accessToken, 'the kept rotation was forgotten before onEndSessions ran');
-    assert.ok(errors.some((line) => /onEndSessions threw .*still acknowledged/.test(line)));
+    assert.deepEqual(rowsDuring, [], 'the index row was removed before onEndSessions ran');
+    assert.equal(errors.length, 1, 'one log line');
+    assert.match(errors[0]!, /onEndSessions threw.*still acknowledged/);
+    assert.ok(!errors[0]!.includes('callback-throws') && !errors[0]!.includes(jti) && !errors[0]!.includes('store is down'), 'naming nothing');
     assert.ok(stub.acked.includes(jti) && !stub.refused.includes(jti), 'the SET is acknowledged, as before');
+  });
+
+  it('a session whose index row could not be written is not tracked, so its subject is not added to the stream', async () => {
+    const receiver = new SignalsReceiver({
+      transmitter: stub.base, headers: () => ({ authorization: 'GNAP client-1' }), pollIntervalMs: 60_000,
+      cacheKeyProvider: new RandomCacheKeyProvider(), onEndSessions: () => undefined,
+      log: { info() {}, warn() {}, error() {} },
+      sessionIndex: {
+        add: () => { throw new Error('store down'); }, remove() {}, byPerson: () => [], byEmail: () => [], byIdpSession: () => [],
+      },
+    });
+    await assert.rejects(receiver.track({ localId: 'L-untracked', person: 'not-tracked' }), /store down/);
+    await receiver.start();
+    receiver.stop();
+    assert.ok(![...stub.subjects].some((one) => one.includes('not-tracked')), 'no Add Subject for a session that was never tracked');
   });
 
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {
@@ -655,9 +690,18 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     const done = await push.finishPush(body, { url: `${sent.pathname}${sent.search}` });
     assert.equal(done.pendingId, target.pending.id);
     assert.ok(opened <= 2, `a finish opened ${opened} entries`);
-    // Without the URL the hash is checked against every pending grant, as before.
-    const fallback = Object.fromEntries(new URLSearchParams(stub.finishFor(started[1]!.redirectUrl, 'scanned')));
-    assert.equal((await push.finishPush(fallback)).pendingId, started[1]!.pending.id);
+    // A finish that carries no token is refused, with or without a URL: it would have to open every pending grant.
+    const tokenless = Object.fromEntries(new URLSearchParams(stub.finishFor(started[1]!.redirectUrl, 'scanned')));
+    await assert.rejects(push.finishPush(tokenless), /needs the request URL/);
+    await assert.rejects(push.finishPush(tokenless, { url: sent.pathname }), /needs the request URL/);
+    const own = new URL(stub.finishUriFor(started[1]!.redirectUrl)!);
+    assert.equal((await push.finishPush(tokenless, { url: `${own.pathname}${own.search}` })).pendingId, started[1]!.pending.id);
+    // Off, a push finish checks the hash against every pending grant, and needs no URL.
+    const scanning = GnapClient.create(GnapClient.resolve(stubConfig(stub, { finishMethod: 'push' }), process.cwd()));
+    const scanned = await scanning.requestGrant();
+    assert.ok('pending' in scanned);
+    const scannedBody = Object.fromEntries(new URLSearchParams(stub.finishFor(scanned.redirectUrl, 'scan')));
+    assert.equal((await scanning.finishPush(scannedBody)).pendingId, scanned.pending.id);
     // Off by default: the configured URI goes out as it is.
     const plain = GnapClient.create(GnapClient.resolve(stubConfig(stub, { finishMethod: 'push' }), process.cwd()));
     const one = await plain.requestGrant();

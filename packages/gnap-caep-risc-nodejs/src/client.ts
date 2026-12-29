@@ -352,7 +352,8 @@ export class GnapClient {
    * Completes a push finish. The authorization server posts `{ hash, interact_ref }` to `finishUri`;
    * there is no browser cookie, and the hash is what authenticates the call. With `pushFinishToken`,
    * pass the request's `url` (a path and query is enough): its token names the one pending grant to
-   * check. Without it every pending grant is checked against the hash.
+   * check, and a finish without a token is refused. Without `pushFinishToken` every pending grant is
+   * checked against the hash.
    */
   async finishPush(body: unknown, options: { url?: string | URL } = {}): Promise<FinishedGrant> {
     if (!body || typeof body !== 'object') throw new GnapError('validation', 'a push finish is a JSON object');
@@ -361,10 +362,11 @@ export class GnapClient {
       if (typeof doc.error === 'string') throw new GnapError('protocol', doc.error, { gnapError: doc.error });
       throw new GnapError('validation', 'a push finish needs hash and interact_ref');
     }
-    const token = this.#pushTokens && options.url !== undefined
-      ? new URL(String(options.url), 'http://finish.invalid').searchParams.get(PUSH_FINISH_PARAM)
-      : null;
-    if (token !== null && this.#pushTokens) {
+    if (this.#pushTokens) {
+      const token = options.url === undefined
+        ? null
+        : new URL(String(options.url), 'http://finish.invalid').searchParams.get(PUSH_FINISH_PARAM);
+      if (token === null) throw new GnapError('validation', `with pushFinishToken a push finish needs the request URL and its ${PUSH_FINISH_PARAM} token`);
       const id = this.#pushTokens.get(token)?.value;
       const pending = this.#match(doc.hash, doc.interact_ref, id ? [id] : [], 'the interaction hash matches no grant in progress');
       this.#pushTokens.delete(token);
@@ -473,21 +475,25 @@ export class GnapClient {
    * kept either. {@link SignalsReceiver} calls this on every ending event when it is given the client.
    * Only a CAEP session-revoked (`eventType`) is narrowed to the provider session it names; any other
    * event, or no `eventType`, matches the person by subject and email, and a provider session only
-   * when the subject names nobody else.
+   * when the subject names nobody else. With `notAfter` (epoch milliseconds: an event applied again
+   * later) only the rotations kept at or before it are dropped, and a rotation started since is left
+   * alone, so a sign-in after the event keeps its grant.
    */
-  forget(subject: SubjectRef, eventType?: string): void {
-    const seq = ++this.#forgetSeq;
+  forget(subject: SubjectRef, eventType?: string, notAfter?: number): void {
     const narrowed = !!subject.idpSession && (eventType === EVENT.sessionRevoked || (!subject.person && !subject.email));
     const refs = narrowed
       ? this.#refsOf({ idpSession: subject.idpSession })
       : this.#refsOf({ person: subject.person, email: subject.email });
-    for (const ref of refs) {
-      this.#forgotten.delete(ref);
-      this.#forgotten.set(ref, seq);
+    if (notAfter === undefined) {
+      const seq = ++this.#forgetSeq;
+      for (const ref of refs) {
+        this.#forgotten.delete(ref);
+        this.#forgotten.set(ref, seq);
+      }
+      while (this.#forgotten.size > FORGOTTEN_REMEMBERED) this.#forgotten.delete(this.#forgotten.keys().next().value!);
     }
-    while (this.#forgotten.size > FORGOTTEN_REMEMBERED) this.#forgotten.delete(this.#forgotten.keys().next().value!);
     // By the tags kept beside each entry: nothing is opened.
-    for (const ref of refs) this.#rotated.deleteTagged(ref);
+    for (const ref of refs) this.#rotated.deleteTagged(ref, notAfter);
   }
 
   /** The HMAC slots a kept rotation can be ended by: its person, email, provider session, continuation URI. */

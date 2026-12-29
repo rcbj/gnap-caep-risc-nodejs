@@ -27,9 +27,14 @@ export interface TrackedSession {
 export interface SessionIndex {
   add(session: TrackedSession): void | Promise<void>;
   remove(localId: string): void | Promise<void>;
-  byPerson(person: string): string[] | Promise<string[]>;
-  byEmail(email: string): string[] | Promise<string[]>;
-  byIdpSession(idpSession: string): string[] | Promise<string[]>;
+  /**
+   * The sessions of a person. `notAfter` (epoch milliseconds), when given, asks for only the sessions
+   * tracked at or before it: an event applied again later must not end a sign-in that came after it.
+   * An index that cannot tell may ignore it; the receiver also filters what it tracked itself.
+   */
+  byPerson(person: string, notAfter?: number): string[] | Promise<string[]>;
+  byEmail(email: string, notAfter?: number): string[] | Promise<string[]>;
+  byIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]>;
 }
 
 export interface MemorySessionIndexOptions {
@@ -56,6 +61,8 @@ export type SessionEvictedListener = (localId: string | undefined) => void;
 
 interface Row {
   envelope: CacheEnvelope;
+  /** When the session was tracked, epoch milliseconds. */
+  createdAt: number;
   expiresAt?: number;
   person?: string;
   email?: string;
@@ -74,6 +81,19 @@ interface Store {
 }
 
 const NAMESPACE = 'ssf-session-index';
+
+/**
+ * A lookup that reached a row this process cannot open (a key id it does not hold). `found` are the
+ * sessions of the rows that did open, so they can still be ended; the rest are left for another try.
+ */
+export class SessionLookupMiss extends GnapError {
+  readonly found: string[];
+
+  constructor(found: string[]) {
+    super('cache_key_unavailable', 'a session index row is sealed under a key this process does not hold');
+    this.found = found;
+  }
+}
 
 /**
  * One process's memory, bounded: rows that have ended go first, then the oldest. No row is keyed by
@@ -196,15 +216,21 @@ export class MemorySessionIndex implements SessionIndex {
   add(session: TrackedSession): void {
     const store = this.#store;
     const slot = this.#slot('local', session.localId);
+    // Sealed first: a key provider that fails then leaves every row, the old one of this session too, as it was.
+    const envelope = sealEntry(this.#key, NAMESPACE, slot, Buffer.from(session.localId, 'utf8'));
+    const email = session.email?.toLowerCase();
+    const person = session.person ? this.#slot('person', session.person) : undefined;
+    const mail = email ? this.#slot('email', email) : undefined;
+    const sid = session.idpSession ? this.#slot('sid', session.idpSession) : undefined;
     this.#drop(slot);
     this.#makeRoom();
-    const email = session.email?.toLowerCase();
     const row: Row = {
-      envelope: sealEntry(this.#key, NAMESPACE, slot, Buffer.from(session.localId, 'utf8')),
+      envelope,
+      createdAt: this.#now(),
       ...(session.expiresAt ? { expiresAt: session.expiresAt.getTime() } : {}),
-      ...(session.person ? { person: this.#slot('person', session.person) } : {}),
-      ...(email ? { email: this.#slot('email', email) } : {}),
-      ...(session.idpSession ? { idpSession: this.#slot('sid', session.idpSession) } : {}),
+      ...(person ? { person } : {}),
+      ...(mail ? { email: mail } : {}),
+      ...(sid ? { idpSession: sid } : {}),
     };
     store.rows.set(slot, row);
     this.#link(store.byPerson, row.person, slot);
@@ -220,7 +246,7 @@ export class MemorySessionIndex implements SessionIndex {
     this.#drop(this.#slot('local', localId));
   }
 
-  #find(map: Map<string, Set<string>>, key: string): string[] {
+  #find(map: Map<string, Set<string>>, key: string, notAfter?: number): string[] {
     const now = this.#now();
     const out: string[] = [];
     let unreadable = false;
@@ -230,6 +256,7 @@ export class MemorySessionIndex implements SessionIndex {
         this.#drop(slot);
         continue;
       }
+      if (notAfter !== undefined && row.createdAt > notAfter) continue;
       // A provider error throws (cache_key_unavailable) and drops nothing.
       const opened = openEntryResult(this.#key, NAMESPACE, slot, row.envelope);
       // Only a row that does not authenticate is dropped. An unknown key id keeps the row (another
@@ -239,20 +266,20 @@ export class MemorySessionIndex implements SessionIndex {
       if (opened.kind !== 'ok') continue;
       out.push(opened.plain.toString('utf8'));
     }
-    if (unreadable) throw new GnapError('cache_key_unavailable', 'a session index row is sealed under a key this process does not hold');
+    if (unreadable) throw new SessionLookupMiss(out);
     return out;
   }
 
-  byPerson(person: string): string[] {
-    return this.#find(this.#store.byPerson, this.#slot('person', person));
+  byPerson(person: string, notAfter?: number): string[] {
+    return this.#find(this.#store.byPerson, this.#slot('person', person), notAfter);
   }
 
-  byEmail(email: string): string[] {
-    return this.#find(this.#store.byEmail, this.#slot('email', email.toLowerCase()));
+  byEmail(email: string, notAfter?: number): string[] {
+    return this.#find(this.#store.byEmail, this.#slot('email', email.toLowerCase()), notAfter);
   }
 
-  byIdpSession(idpSession: string): string[] {
-    return this.#find(this.#store.byIdpSession, this.#slot('sid', idpSession));
+  byIdpSession(idpSession: string, notAfter?: number): string[] {
+    return this.#find(this.#store.byIdpSession, this.#slot('sid', idpSession), notAfter);
   }
 }
 
@@ -289,16 +316,16 @@ export class HashedSessionIndex implements SessionIndex {
     return this.#inner.remove(localId);
   }
 
-  byPerson(person: string): string[] | Promise<string[]> {
-    return this.#inner.byPerson(this.#slot('person', person));
+  byPerson(person: string, notAfter?: number): string[] | Promise<string[]> {
+    return this.#inner.byPerson(this.#slot('person', person), notAfter);
   }
 
-  byEmail(email: string): string[] | Promise<string[]> {
-    return this.#inner.byEmail(this.#slot('email', email.toLowerCase()));
+  byEmail(email: string, notAfter?: number): string[] | Promise<string[]> {
+    return this.#inner.byEmail(this.#slot('email', email.toLowerCase()), notAfter);
   }
 
-  byIdpSession(idpSession: string): string[] | Promise<string[]> {
-    return this.#inner.byIdpSession(this.#slot('sid', idpSession));
+  byIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]> {
+    return this.#inner.byIdpSession(this.#slot('sid', idpSession), notAfter);
   }
 }
 
