@@ -138,7 +138,7 @@ describe('the JOSE providers under concurrency', () => {
       ...['ES256K', 'EdDSA-ed448', 'ML-DSA-44', 'SLH-DSA-SHA2-128s', 'ML-DSA-65-ES256-draft07', 'ML-DSA-87-Ed448-draft03'].map((n) => valid.find((v) => v.file.endsWith(`/${n}.json`))!),
     ];
     const bad = vectors.filter((v) => v.expect === 'invalid' && /\/(ES256|ES256K|ML-DSA-44|SLH-DSA-SHAKE-128s|ML-DSA-44-ES256-draft07)--/.test(v.file));
-    assert.equal(mixed.filter(Boolean).length, 10);
+    assert.equal(mixed.filter(Boolean).length, 11);
     assert.ok(bad.length >= 10);
     const signers = ['ES256', 'ES256K', 'EdDSA', 'ML-DSA-65', 'ML-DSA-44-Ed25519'].map((alg) => {
       const { privateJwk } = JwsSigningKey.generate(alg);
