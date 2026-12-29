@@ -392,6 +392,31 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     noSecretIn(inspect(gnap, { depth: 9, showHidden: true }), secrets);
   });
 
+  it('names a pending grant by a random value of its own, and hands the interaction nonce to nobody', async () => {
+    const gnap = clientOf(stub);
+    for (let round = 0; round < 20; round += 1) {
+      const started = await gnap.requestGrant({ context: { round } });
+      assert.ok('pending' in started);
+      const nonce = stub.nonceFor(started.redirectUrl)!;
+      assert.ok(nonce, 'the stub saw the nonce');
+      const { pending } = started;
+      assert.notEqual(pending.id, nonce);
+      assert.equal(Buffer.from(pending.id, 'base64url').length, 32);
+      assert.equal(pending.clientNonce, undefined);
+      assert.ok(!Object.values(pending).some((value) => value === nonce), 'no public field');
+      const shown = [
+        JSON.stringify(pending), JSON.stringify(started), String(pending), `${pending}`,
+        inspect(pending, { depth: 9, showHidden: true }), inspect(started, { depth: 9, showHidden: true }),
+        inspect(gnap, { depth: 9, showHidden: true }), String(gnap), JSON.stringify(Object.keys(gnap)),
+      ];
+      for (const text of shown) noSecretIn(text, [nonce]);
+      const done = await gnap.finishRedirect(stub.finishFor(started.redirectUrl, `id-${round}`), { allowedIds: [pending.id] });
+      assert.equal(done.pendingId, pending.id);
+      for (const text of [JSON.stringify(done), inspect(done, { depth: 9, showHidden: true }), String(done.grant)]) noSecretIn(text, [nonce]);
+      await assert.rejects(gnap.finishRedirect(stub.finishFor(started.redirectUrl, `id-${round}`), { allowedIds: [nonce] }), /this browser|already used/);
+    }
+  });
+
   it('a revocation while a rotation is in flight: the rotation is not kept and not handed back', async () => {
     for (let round = 0; round < 10; round += 1) {
       const gnap = clientOf(stub);

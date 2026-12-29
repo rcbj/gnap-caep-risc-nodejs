@@ -4,7 +4,7 @@ The library holds a little state between calls, all of it in this process's memo
 
 | What | Holds a token | Where |
 |---|---|---|
-| Pending grants, from `requestGrant()` until the finish | the continuation token | `GnapClient`, sealed |
+| Pending grants, from `requestGrant()` until the finish (the pending id is a random value of its own) | the continuation token | `GnapClient`, sealed |
 | The rotations it has done, so a caller with the old grant gets the new one | the access token and the management token | `GnapClient`, sealed |
 | Interaction hashes already used | no | `GnapClient`, by HMAC slot |
 | Continuation URIs this client revoked | no | `GnapClient`, by HMAC slot |

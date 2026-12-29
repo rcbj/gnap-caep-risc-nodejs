@@ -67,6 +67,8 @@ export interface Stub {
   ssfAuthorization: string[];
   /** The redirect query that finishes the interaction `redirectUrl` started, as `sub`. */
   finishFor(redirectUrl: string, sub: string): string;
+  /** The interaction nonce the client sent for the interaction `redirectUrl` started. */
+  nonceFor(redirectUrl: string): string | undefined;
   /** Queues a SET about `sub`. */
   signal(sub: string, type?: string): string;
   /** Whether every queued SET has been acknowledged. */
@@ -245,6 +247,9 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
       const ref = `ref-${n}-${sub}`;
       const hash = createHash('sha256').update(`${nonces.get(n)}\nserver-nonce\n${ref}\n${base}/gnap`).digest('base64url');
       return new URLSearchParams({ hash, interact_ref: ref }).toString();
+    },
+    nonceFor(redirectUrl: string): string | undefined {
+      return nonces.get(new URL(redirectUrl).pathname.split('/').pop()!);
     },
     signal(sub: string, type = EVENT.sessionRevoked): string {
       const jti = randomUUID();

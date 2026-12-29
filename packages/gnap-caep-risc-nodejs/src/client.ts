@@ -42,6 +42,9 @@ function redactedGrant(grant: Grant): Grant {
   return redactTokens(grant, 'Grant');
 }
 
+/** A pending grant as this client keeps it, sealed: with the interaction nonce. */
+type StoredPending = PendingGrant & { clientNonce: string };
+
 /** A continuation or management handle. The token is presented as `Authorization: GNAP`. */
 export interface Continuation {
   uri: string;
@@ -69,8 +72,13 @@ export interface Grant {
 
 /** An interaction the browser has been sent to finish. Kept in this process, named by `id`. */
 export interface PendingGrant {
+  /** A random value of its own (32 bytes, base64url), for a cookie or a URL. */
   id: string;
-  clientNonce: string;
+  /**
+   * @deprecated Not filled. The client's interaction nonce stays sealed in this process; it is an
+   * input of the finish hash and is not handed to the application.
+   */
+  clientNonce?: string;
   serverNonce: string;
   hashMethod: 'sha-256';
   continue: Continuation;
@@ -143,7 +151,7 @@ export class GnapClient {
   /** The key every cache of this client seals with; random and in memory unless the application gave one. */
   readonly #cacheKey: CacheKeyProvider;
   /** Pending grants, by id. Sealed: they carry continuation tokens. */
-  readonly #pending: SealedMemoryCache<PendingGrant>;
+  readonly #pending: SealedMemoryCache<StoredPending>;
   /** Interaction hashes already used, by their slot. */
   readonly #used = new Set<string>();
   /** Continuation URIs this client revoked, by their slot, oldest first. */
@@ -169,7 +177,7 @@ export class GnapClient {
       ...(cache.idleTimeout !== undefined ? { idleTimeout: cache.idleTimeout } : {}),
       ...(cache.absoluteLifetime !== undefined ? { absoluteLifetime: cache.absoluteLifetime } : {}),
     };
-    this.#pending = new SealedMemoryCache<PendingGrant>({ namespace: 'gnap-pending', max: 1001, ...lifetimes });
+    this.#pending = new SealedMemoryCache<StoredPending>({ namespace: 'gnap-pending', max: 1001, ...lifetimes });
     this.#rotated = new SealedMemoryCache<Grant>({ namespace: 'gnap-rotated', max: 1000, ...lifetimes });
     this.#subIdFormats = [...config.subIdFormats];
     this.#assertionFormats = [...config.assertionFormats];
@@ -582,8 +590,9 @@ export class GnapClient {
     }
     const cont = this.#continuation((answer as { continue?: unknown }).continue, 'continue');
     const waitMs = (cont.wait ?? 0) * 1000;
-    const pending: PendingGrant = {
-      id: clientNonce,
+    const pending: StoredPending = {
+      // The id is a random value of its own, never the nonce the finish hash is made from.
+      id: randomBytes(32).toString('base64url'),
       clientNonce,
       serverNonce: interact.finish,
       hashMethod: 'sha-256',
@@ -597,15 +606,16 @@ export class GnapClient {
     };
     this.#sweep();
     this.#pending.set(pending.id, pending);
-    redactTokens(pending.continue, 'Continuation');
-    return redactTokens(pending, 'PendingGrant');
+    const { clientNonce: _kept, ...shown } = pending;
+    redactTokens(shown.continue, 'Continuation');
+    return redactTokens(shown, 'PendingGrant');
   }
 
-  #match(hash: string, interactRef: string, allowedIds?: readonly string[]): PendingGrant {
+  #match(hash: string, interactRef: string, allowedIds?: readonly string[]): StoredPending {
     if (this.#used.has(this.#usedSlot(hash))) throw new GnapError('validation', 'this interaction finish was already used');
     // With allowedIds only those slots are opened; a push finish has no browser, so every one is.
     const candidates = allowedIds
-      ? allowedIds.map((id) => this.#pending.get(id)?.value).filter((one): one is PendingGrant => !!one && allowedIds.includes(one.id))
+      ? allowedIds.map((id) => this.#pending.get(id)?.value).filter((one): one is StoredPending => !!one && allowedIds.includes(one.id))
       : [...this.#pending.values()].map((one) => one.value);
     for (const pending of candidates) {
       const expected = interactionHash(pending.clientNonce, pending.serverNonce, interactRef, pending.grantEndpoint);
@@ -625,7 +635,7 @@ export class GnapClient {
     return slotKey(this.#cacheKey, `used\u0000${hash}`);
   }
 
-  async #finish(pending: PendingGrant, interactRef: string, hash: string): Promise<FinishedGrant> {
+  async #finish(pending: StoredPending, interactRef: string, hash: string): Promise<FinishedGrant> {
     this.#pending.delete(pending.id);
     this.#used.add(this.#usedSlot(hash));
     if (this.#used.size > 1000) this.#used.delete(this.#used.values().next().value!);
