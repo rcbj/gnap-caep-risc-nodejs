@@ -38,6 +38,8 @@ const APPLIED_REMEMBERED = 10_000;
 
 /** How long a SET that could not be applied is left for redelivery before it is refused and retried here. */
 const RETRY_WINDOW_MS = 15 * 60_000;
+/** How far after a SET's `iat` a session may have been tracked and still be ended by its retry. */
+const RETRY_CLOCK_SKEW_MS = 60_000;
 /** How many events that could not be applied are kept to be retried at each poll. */
 const RETRY_LIST_SIZE = 10_000;
 /** How many SETs that are waiting for redelivery are remembered, with when they first failed. */
@@ -145,6 +147,13 @@ export interface SignalsReceiverOptions {
   retryWindowMs?: number;
   /** At most this many events are kept to be applied again; when it is full the oldest is dropped, and logged. Default 10000. */
   retryListSize?: number;
+  /**
+   * How far after a SET's `iat` a session may have been tracked (or a rotation kept) and still be
+   * ended when the event is applied again from the retry list, in milliseconds. The transmitter's
+   * clock and this one can differ, and ending a sign-in once more is the safer error than missing a
+   * revocation. Default 60000; `0` turns the tolerance off.
+   */
+  retryClockSkewMs?: number;
   /** The clock, for the retry window. Tests move it. */
   now?: () => number;
   /** Where the receiver logs. Default console. */
@@ -671,7 +680,10 @@ export class SignalsReceiver {
    */
   async #apply(item: PendingEvent, retry = false): Promise<void> {
     const { jti, type, body, subject } = item;
-    const notAfter = retry && item.iat !== undefined ? item.iat * 1000 : undefined;
+    // One bound for every comparison: the index lookups, the client's kept rotations and this receiver's own sessions.
+    const notAfter = retry && item.iat !== undefined
+      ? item.iat * 1000 + (this.#options.retryClockSkewMs ?? RETRY_CLOCK_SKEW_MS)
+      : undefined;
     let missed: Redeliver | undefined;
     let sessions: string[];
     try {

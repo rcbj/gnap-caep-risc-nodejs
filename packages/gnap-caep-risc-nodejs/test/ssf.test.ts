@@ -452,6 +452,56 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.deepEqual(rows.byPerson('urn:uuid:uma'), ['L-new'], 'the sign-in after the event survives');
   });
 
+  for (const [skew, expected] of [[undefined, ['L-30s', 'L-old']], [0, ['L-old']]] as const) {
+    it(`a retried event ends sessions tracked up to retryClockSkewMs after its iat (${skew ?? 'default 60000'})`, async () => {
+      let clock = 6_000_000_000_000;
+      let failing = true;
+      const removed: string[] = [];
+      const rows = new MemorySessionIndex({ now: () => clock });
+      const flaky = {
+        add: (one: Parameters<MemorySessionIndex['add']>[0]) => rows.add(one),
+        remove: (id: string) => {
+          if (failing) throw new Error('store down');
+          removed.push(id);
+          rows.remove(id);
+        },
+        byPerson: (p: string, notAfter?: number) => rows.byPerson(p, notAfter),
+        byEmail: (e: string, notAfter?: number) => rows.byEmail(e, notAfter),
+        byIdpSession: (i: string, notAfter?: number) => rows.byIdpSession(i, notAfter),
+      };
+      const forgotten: Array<number | undefined> = [];
+      const receiver = new SignalsReceiver({
+        transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: flaky,
+        client: { forget: (_subject, _type, notAfter) => { forgotten.push(notAfter); } },
+        onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, retryWindowMs: 1_000, now: () => clock,
+        ...(skew !== undefined ? { retryClockSkewMs: skew } : {}),
+      });
+      const iat = clock / 1000;
+      await receiver.track(session('L-old', 'vera', 'IDP-V0'));
+      await receiver.start();
+      const jti = randomUUID();
+      stub.queue.set(jti, jws({
+        iss: stub.url, aud: 'my-app', jti, iat,
+        sub_id: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:vera' }, events: { [EVENT.accountDisabled]: { event_timestamp: 1 } },
+      }));
+      await receiver.pollOnce();
+      clock += 2_000;
+      await receiver.pollOnce();
+      await receiver.pollOnce();
+      assert.ok(jti in stub.errs, 'refused, and kept on the retry list');
+      clock = iat * 1000 + 30_000;
+      await receiver.track(session('L-30s', 'vera', 'IDP-V1'));
+      clock = iat * 1000 + 90_000;
+      await receiver.track(session('L-90s', 'vera', 'IDP-V2'));
+      failing = false;
+      await receiver.pollOnce();
+      receiver.stop();
+      assert.deepEqual(removed.sort(), [...expected]);
+      assert.ok(rows.byPerson('urn:uuid:vera').includes('L-90s'), 'a sign-in 90 s after the event survives');
+      assert.equal(forgotten.at(-1), iat * 1000 + (skew ?? 60_000), 'the client is given the same bound');
+    });
+  }
+
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
     let failing = true;
     const rows = new MemorySessionIndex();
