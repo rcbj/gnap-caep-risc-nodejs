@@ -116,6 +116,47 @@ describe('iya-sts signature interop vectors (JWS)', () => {
     await assert.rejects(verifyCompactJws(`${h}.${p}.${s}=`, v.jwks.keys), /not base64url/);
   });
 
+  it('decodes base64url segments and key members strictly, for jose and iya algorithms', async () => {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    // The same octets, a different last character: only possible when there are unused bits.
+    const twist = (text: string) => `${text.slice(0, -1)}${alphabet[alphabet.indexOf(text.at(-1)!) ^ 1]}`;
+    // jose rows: ES256, RS256, ML-DSA-44, EdDSA on Ed25519; iya rows: ES256K, Ed448, SLH-DSA, a composite.
+    for (const name of ['ES256', 'RS256', 'ML-DSA-44', 'EdDSA-ed25519', 'ES256K', 'EdDSA-ed448', 'SLH-DSA-SHA2-128s', 'ML-DSA-44-ES256-draft07']) {
+      const v = vectors.find((x) => x.file.endsWith(`/${name}.json`))!;
+      const [h, p, s] = v.token.split('.') as [string, string, string];
+      assert.ok(s.length % 4, name);
+      await assert.rejects(verifyCompactJws(`${h}.${p}.${twist(s)}`, v.jwks.keys), /not canonical base64url/, name);
+      await assert.rejects(verifyCompactJws(`${h}.${p}.${s}=`, v.jwks.keys), /not base64url/, name);
+      let odd = s;
+      while (odd.length % 4 !== 1) odd += 'A';
+      await assert.rejects(verifyCompactJws(`${h}.${p}.${odd}`, v.jwks.keys), /not canonical base64url/, `${name}: impossible length`);
+      // A published key member with stray bits is not used.
+      const key = v.jwks.keys[0]!;
+      let members = 0;
+      for (const member of ['n', 'x', 'y', 'pub']) {
+        const value = key[member];
+        if (typeof value !== 'string' || value.length % 4 === 0) continue;
+        members += 1;
+        await assert.rejects(verifyCompactJws(v.token, [{ ...key, [member]: twist(value) }]), /not canonical base64url/, `${name} ${member}`);
+      }
+      assert.ok(members > 0, `${name} has a key member with unused bits`);
+    }
+    // Header and payload: signed over the altered text, so only the decoder can refuse them.
+    const pair = [['ES256', generateKeyPairSync('ec', { namedCurve: 'P-256' })], ['EdDSA', generateKeyPairSync('ed448')]] as const;
+    for (const [alg, { privateKey, publicKey }] of pair) {
+      let header = '';
+      let payload = '';
+      for (let i = 0; header.length % 4 === 0; i += 1) header = b64({ alg, kid: `k${'x'.repeat(i)}` });
+      for (let i = 0; payload.length % 4 === 0; i += 1) payload = b64({ a: 'y'.repeat(i) });
+      const kid = (JSON.parse(Buffer.from(header, 'base64url').toString('utf8')) as { kid: string }).kid;
+      const keys = [{ ...publicKey.export({ format: 'jwk' }), kid } as Jwk];
+      const signedAs = (hh: string, pp: string) => `${hh}.${pp}.${sign(alg === 'ES256' ? 'sha256' : null, Buffer.from(`${hh}.${pp}`), alg === 'ES256' ? { key: privateKey, dsaEncoding: 'ieee-p1363' } : privateKey).toString('base64url')}`;
+      await verifyCompactJws(signedAs(header, payload), keys);
+      await assert.rejects(verifyCompactJws(signedAs(twist(header), payload), keys), /header is not canonical base64url/, alg);
+      await assert.rejects(verifyCompactJws(signedAs(header, twist(payload)), keys), /payload is not canonical base64url/, alg);
+    }
+  });
+
   it('lists no algorithm the vectors do not prove', async () => {
     const proven = new Set<string>();
     for (const v of signed.filter((x) => x.expect === 'valid')) {

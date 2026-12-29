@@ -50,13 +50,21 @@ const ALGS: Record<string, KeyShape> = {
 
 const PROVIDERS: Record<'standard' | 'iya', JwsProvider> = { standard: standardJose, iya: iyaJose };
 
-/** Strict base64url (RFC 7515 section 2): no padding, nothing outside the alphabet, no stray trailing bits. */
+/**
+ * Strict base64url (RFC 7515 section 2), applied to every segment and key member before either
+ * provider runs: nothing outside the URL-safe alphabet, no padding, no impossible length, and the
+ * octets must encode back to exactly the text (so no stray trailing bits).
+ */
 const b64url = (value: string, what: string): Buffer => {
   if (!/^[A-Za-z0-9_-]*$/.test(value)) throw fail(`the JWS ${what} is not base64url`);
   const bytes = Buffer.from(value, 'base64url');
-  if (bytes.toString('base64url') !== value) throw fail(`the JWS ${what} is not canonical base64url`);
+  if (value.length % 4 === 1 || bytes.toString('base64url') !== value) throw fail(`the JWS ${what} is not canonical base64url`);
   return bytes;
 };
+
+/** {@link b64url} as a test, for a key member. */
+const strictOctets = (value: string): boolean =>
+  /^[A-Za-z0-9_-]*$/.test(value) && value.length % 4 !== 1 && Buffer.from(value, 'base64url').toString('base64url') === value;
 
 /** Whether the key could be one for this algorithm, before any cryptography. */
 function fits(jwk: Jwk, alg: string, shape: KeyShape): boolean {
@@ -79,9 +87,18 @@ function providerFor(alg: string, jwk: Jwk): JwsProvider {
   return PROVIDERS[provider];
 }
 
-/** This library's checks on a key before either provider sees it: canonical `pub`, RSA of 2048 bits or more. */
+/** The JWK members that are base64url octets, for every key type this verifier takes. */
+const KEY_OCTETS = ['n', 'e', 'x', 'y', 'pub'] as const;
+
+/**
+ * This library's checks on a key before either provider sees it: every base64url member decoded
+ * strictly (RFC 7515 section 2, as the token's own segments are), and RSA of 2048 bits or more.
+ */
 function checkKey(jwk: Jwk, shape: KeyShape): void {
-  if (shape.kty === 'AKP') b64url(String(jwk.pub), 'key');
+  for (const member of KEY_OCTETS) {
+    // A plain Error: the key is unusable, and the next candidate is still tried.
+    if (jwk[member] !== undefined && !strictOctets(String(jwk[member]))) throw new Error(`its ${member} is not canonical base64url`);
+  }
   if (shape.kty === 'RSA') {
     const bits = createPublicKey({ key: jwk as never, format: 'jwk' }).asymmetricKeyDetails?.modulusLength ?? 0;
     if (bits < 2048) throw new Error(`the RSA key is ${bits} bits; at least 2048 are required`);
