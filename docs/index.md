@@ -27,6 +27,7 @@ npm install gnap-caep-risc-nodejs
 
 - **[Server-side guide](guide.md):** the configuration, the key, the login route, and the callback.
 - **[Handling CAEP and RISC events](signals.md):** what the receiver ends, and how it authenticates.
+- **[The token cache](token-cache.md):** what the library keeps between calls, sealed under a random in-memory key, and every default.
 - **[Configuration and API reference](reference.md):** every setting and the API.
 - **[TypeScript API](api/)** (TypeDoc), generated from the source.
 - **[Setting up iya-sts](configure.md):** registering the key.

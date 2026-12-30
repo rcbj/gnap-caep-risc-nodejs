@@ -59,6 +59,17 @@ export const DEFAULT_ENDING_EVENTS: readonly string[] = [
   EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
 ];
 
+/**
+ * The events that also end sessions when the application opts in: a credential or an identifier
+ * changed, or the claims the token carried changed. Not in the default, so a session continues
+ * through them unless `endOn` names them; `endOn: [...DEFAULT_ENDING_EVENTS, ...CREDENTIAL_ENDING_EVENTS]`
+ * is the wider set. identifier-changed is not in DEFAULT_EVENTS_REQUESTED: add it to `eventsRequested`
+ * as well to receive it.
+ */
+export const CREDENTIAL_ENDING_EVENTS: readonly string[] = [
+  EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged,
+];
+
 /** Who and what an event's subject names, in the terms the session index is searched by. */
 export interface SubjectRef {
   /** The person: an `iss_sub`'s `sub`, when its `iss` is the transmitter's issuer. */

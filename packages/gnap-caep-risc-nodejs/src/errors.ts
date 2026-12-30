@@ -8,8 +8,10 @@
  * - `validation`: a check on a callback, a token, or a subject failed (hash, audience, time, origin).
  * - `signature`: a key proof or a token's signature does not verify, or uses an algorithm this client refuses.
  * - `ssf`: the Shared Signals transmitter could not be found, or its stream created or polled.
+ * - `cache_key_unavailable`: the cache key provider threw or answered a promise, so a cache could not
+ *   be read or written. Nothing was deleted and nothing was accepted; retry once the provider is back.
  */
-export type GnapErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'ssf';
+export type GnapErrorCode = 'config' | 'discovery' | 'protocol' | 'validation' | 'signature' | 'ssf' | 'cache_key_unavailable';
 
 /** A continuation the authorization server returned with an error, usually `too_fast`. */
 export interface ErrorContinuation {
@@ -26,8 +28,11 @@ export class GnapError extends Error {
   readonly gnapError?: string;
   /** The `context` the grant request was started with, when a finish fails after the browser returns. */
   context?: unknown;
-  /** A replacement `continue` from the error body. */
-  readonly continuation?: ErrorContinuation;
+  /**
+   * A replacement `continue` from the error body. It carries a token, so it is not enumerable: a
+   * logged or inspected error does not print it, and its own `toString` and `util.inspect` are redacted.
+   */
+  declare readonly continuation?: ErrorContinuation;
   /** The HTTP status that caused it, when a server answered one (401 from a transmitter, for example). */
   readonly status?: number;
 
@@ -43,7 +48,12 @@ export class GnapError extends Error {
     this.code = code;
     if (options.gnapError) this.gnapError = options.gnapError;
     if (options.context !== undefined) this.context = options.context;
-    if (options.continuation) this.continuation = options.continuation;
+    if (options.continuation) {
+      const text = 'Continuation [redacted]';
+      Object.defineProperty(options.continuation, 'toString', { value: () => text, enumerable: false, configurable: true });
+      Object.defineProperty(options.continuation, Symbol.for('nodejs.util.inspect.custom'), { value: () => text, enumerable: false, configurable: true });
+      Object.defineProperty(this, 'continuation', { value: options.continuation, enumerable: false, writable: false, configurable: true });
+    }
     if (options.status !== undefined) this.status = options.status;
   }
 }
