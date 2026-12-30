@@ -32,6 +32,12 @@ const FRONT_CHANNEL = ['access_token', 'id_token', 'token', 'value', 'continue',
 const REVOKED_REMEMBERED = 10_000;
 /** How many people or provider sessions {@link GnapClient.forget} remembers, for rotations in flight. */
 const FORGOTTEN_REMEMBERED = 10_000;
+/**
+ * How many forgets of one person or provider session are kept apart, each with its own bound. When a
+ * ninth comes, the two oldest are folded into one with the later sequence number and the wider bound,
+ * which can stop a rotation it need not, and never keeps one it should stop.
+ */
+const FORGETS_PER_SUBJECT = 8;
 /** GNAP errors that say the management or continuation token just sent is no longer good. */
 const SPENT_HANDLE = ['invalid_rotation', 'invalid_continuation'];
 /** The query parameter of a push finish URI that names its pending grant (`pushFinishToken`). */
@@ -174,10 +180,10 @@ export class GnapClient {
   /** How many times each slot is in {@link GnapClient.#revoked}, which keeps repeats as it always did. */
   readonly #revokedSet = new Map<string, number>();
   /**
-   * People and provider sessions {@link GnapClient.forget} was told about, by slot: the forget's
-   * sequence number, and the latest sign-in it ends (`Infinity` when it had no bound).
+   * People and provider sessions {@link GnapClient.forget} was told about, by slot: each forget's
+   * sequence number and the latest sign-in it ends (`Infinity` when it had no bound), oldest first.
    */
-  readonly #forgotten = new Map<string, { seq: number; notAfter: number }>();
+  readonly #forgotten = new Map<string, Array<{ seq: number; notAfter: number }>>();
   #forgetSeq = 0;
   #pepReady: Promise<void> | undefined;
   #pepStartError: string | undefined;
@@ -465,8 +471,10 @@ export class GnapClient {
     const subject = grant.subject;
     if (since === undefined || !subject) return false;
     for (const ref of this.#refsOf({ person: subject.sub, email: subject.email, idpSession: subject.sid })) {
-      const at = this.#forgotten.get(ref);
-      if (at !== undefined && at.seq > since && wholeSecond(grant.grantedAt ?? 0) <= at.notAfter) return true;
+      const signedIn = wholeSecond(grant.grantedAt ?? 0);
+      for (const at of this.#forgotten.get(ref) ?? []) {
+        if (at.seq > since && signedIn <= at.notAfter) return true;
+      }
     }
     return false;
   }
@@ -498,10 +506,15 @@ export class GnapClient {
     const seq = ++this.#forgetSeq;
     const bound = notAfter ?? Infinity;
     for (const ref of refs) {
-      // Two forgets while one rotation runs: the wider bound is kept, so neither is missed.
-      const before = this.#forgotten.get(ref);
+      // Each forget keeps its own bound, so a sign-in after a bounded one keeps its rotation in flight.
+      const list = this.#forgotten.get(ref) ?? [];
       this.#forgotten.delete(ref);
-      this.#forgotten.set(ref, { seq, notAfter: Math.max(before?.notAfter ?? -Infinity, bound) });
+      list.push({ seq, notAfter: bound });
+      if (list.length > FORGETS_PER_SUBJECT) {
+        const [a, b] = list.splice(0, 2) as [{ seq: number; notAfter: number }, { seq: number; notAfter: number }];
+        list.unshift({ seq: Math.max(a.seq, b.seq), notAfter: Math.max(a.notAfter, b.notAfter) });
+      }
+      this.#forgotten.set(ref, list);
     }
     while (this.#forgotten.size > FORGOTTEN_REMEMBERED) this.#forgotten.delete(this.#forgotten.keys().next().value!);
     // By the tags kept beside each entry: nothing is opened.

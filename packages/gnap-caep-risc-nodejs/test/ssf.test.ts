@@ -626,6 +626,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
   });
 
   it('the retry list is applied within a budget of 100 entries per poll, going on from the first not tried, logged once', async () => {
+    let clock = 0;
     const rows = new MemorySessionIndex();
     const ids = Array.from({ length: 150 }, (_, i) => `L-bud-${i}`);
     const failing = new Set(ids);
@@ -636,11 +637,13 @@ describe('the receiver ends exactly the sessions an event names, through a share
     const receiver = new SignalsReceiver({
       transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counting, onEndSessions: () => undefined,
       pollIntervalMs: 60_000, retryWindowMs: 0, log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+      now: () => clock,
     });
     for (const [i, id] of ids.entries()) await receiver.track(session(id, `bud-${i}`, `IDP-BUD-${i}`));
     await receiver.start();
     const jtis = ids.map((_, i) => deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:bud-${i}` }));
-    // Each SET is older than the window of 0, so its first failure refuses it.
+    // A second ahead of every SET's iat, so each is older than the window of 0 and its first failure refuses it.
+    clock = Date.now() + 1000;
     await receiver.pollOnce();
     assert.ok(jtis.every((jti) => stub.queue.has(jti) && !(jti in stub.errs)), 'refused at this poll, sent with the next');
     attempts.length = 0;

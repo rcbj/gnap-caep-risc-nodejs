@@ -708,6 +708,32 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     assert.ok((await laterRacing).accessToken);
   });
 
+  it('a bounded forget after an earlier forget still lets a later sign-in\'s rotation in flight finish, and stops an earlier grant\'s', async () => {
+    const gnap = clientOf(stub);
+    const earlier = await signIn(stub, gnap, 'bound-twice');
+    gnap.forget({ person: 'bound-twice' }, EVENT.accountDisabled);
+    const notAfter = Date.now();
+    await nextSecond();
+    const later = await signIn(stub, gnap, 'bound-twice');
+    const earlierRacing = gnap.ensureFresh({ ...earlier, expiresAt: Date.now() + 1000 });
+    const laterRacing = gnap.ensureFresh({ ...later, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'bound-twice' }, EVENT.accountDisabled, notAfter);
+    await assert.rejects(earlierRacing, /ended while/);
+    assert.ok((await laterRacing).accessToken, 'signed in after the bound: its rotation is kept');
+  });
+
+  it('forget() keeps a bounded list of forgets per person, folding the oldest so a rotation is stopped rather than kept', async () => {
+    const gnap = clientOf(stub);
+    const first = await signIn(stub, gnap, 'bound-many');
+    const notAfter = Date.now();
+    const racing = gnap.ensureFresh({ ...first, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'bound-many' }, EVENT.accountDisabled, notAfter);
+    for (let i = 0; i < 20; i += 1) gnap.forget({ person: 'bound-many' }, EVENT.accountDisabled, 0);
+    await assert.rejects(racing, /ended while/, 'the bound that stops it survives every fold');
+  });
+
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {
     for (let round = 0; round < 5; round += 1) {
       const gnap = clientOf(stub);
