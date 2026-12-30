@@ -606,7 +606,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
     const failing = new Set(['L-ea', 'L-eb']);
     const receiver = new SignalsReceiver({
       transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing),
-      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, retryWindowMs: 60_000, failuresRemembered: 1, now: () => clock,
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, retryWindowMs: 60_000, failureTrackSize: 1, now: () => clock,
     });
     await receiver.track(session('L-ea', 'erin', 'IDP-EA'));
     await receiver.track(session('L-eb', 'emma', 'IDP-EB'));

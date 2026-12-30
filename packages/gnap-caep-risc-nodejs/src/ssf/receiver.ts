@@ -43,7 +43,7 @@ const RETRY_CLOCK_SKEW_MS = 60_000;
 /** How many events that could not be applied are kept to be retried at each poll. */
 const RETRY_LIST_SIZE = 10_000;
 /** How many SETs that are waiting for redelivery are remembered, with when they first failed. */
-const FAILURES_REMEMBERED = 10_000;
+const FAILURE_TRACK_SIZE = 10_000;
 /** At most this many retry-list entries are tried at one poll... */
 const RETRY_BUDGET_ENTRIES = 100;
 /** ...or for this long, whichever comes first; the next poll goes on from the first one not tried. */
@@ -163,7 +163,7 @@ export interface SignalsReceiverOptions {
    * out of that list is treated as past its window: if it fails again it is refused and its events
    * go on the retry list at once. Default 10000.
    */
-  failuresRemembered?: number;
+  failureTrackSize?: number;
   /** The clock, for the retry window. Tests move it. */
   now?: () => number;
   /** Where the receiver logs. Default console. */
@@ -610,7 +610,7 @@ export class SignalsReceiver {
     if (!failing) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is left for redelivery and retried');
       this.#failing.set(jti, { at: now, done: err.done });
-      const max = this.#options.failuresRemembered ?? FAILURES_REMEMBERED;
+      const max = this.#options.failureTrackSize ?? FAILURE_TRACK_SIZE;
       while (this.#failing.size > max) {
         // Pushed out, but not forgotten: a later failure of it is past its window, not given a new one.
         const [oldest, entry] = this.#failing.entries().next().value!;
