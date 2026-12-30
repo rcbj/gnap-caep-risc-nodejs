@@ -918,7 +918,9 @@ export class SignalsReceiver {
    * The local sessions an event names. Only a CAEP session-revoked with a provider session is narrowed
    * to the local sessions started from it. Every other event — an account, a credential, a RISC
    * sessions-revoked — names every local session of the person (by subject, then email), even when its
-   * complex subject also carries a session; a provider session alone is used only when it names nobody else.
+   * complex subject also carries a session. A subject that names only a provider session ends every
+   * session of each person who holds a session under it, together with that provider session's own;
+   * when nobody holds one, that provider session's own only.
    */
   async #sessionsFor(type: string, subject: SubjectRef, notAfter?: number): Promise<string[]> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];

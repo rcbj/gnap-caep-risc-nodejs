@@ -502,7 +502,8 @@ export class GnapClient {
    * kept either. {@link SignalsReceiver} calls this on every ending event when it is given the client.
    * Only a CAEP session-revoked (`eventType`) is narrowed to the provider session it names; any other
    * event, or no `eventType`, matches the person by subject and email, and a provider session only
-   * when the subject names nobody else. With `notAfter` (epoch milliseconds: an event applied again
+   * when the subject names nobody else (the receiver then also forgets each person it found holding a
+   * session under that provider session). With `notAfter` (epoch milliseconds: an event applied again
    * later) only the grants signed in at or before it, rounded down to whole seconds, are ended: their
    * kept rotations are dropped and a rotation of theirs in flight is not kept, however recently they
    * were rotated, while a sign-in after the event keeps its grant.
