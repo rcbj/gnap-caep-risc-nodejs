@@ -3,6 +3,7 @@
 // provider's session id (the ID token `sid`) — and this index turns that into local sessions to end.
 
 import { EndHeap, wholeSecond, openEntryResult, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
+import { randomBytes } from 'node:crypto';
 import { GnapError } from '../errors.ts';
 
 /** What one of the application's sessions is known by. */
@@ -11,8 +12,13 @@ export interface TrackedSession {
   localId: string;
   /** The person's subject (`sub`). */
   person?: string | undefined;
-  /** The person's email, for an event whose subject is an `email`. Compared without case. */
+  /**
+   * The person's email, for an event whose subject is an `email`. Compared without case, and indexed
+   * and matched only with `emailVerified`.
+   */
   email?: string | undefined;
+  /** True only when the provider said `email_verified: true`. An email is matched only when verified. */
+  emailVerified?: boolean | undefined;
   /** The provider's session id: the ID token `sid`. */
   idpSession?: string | undefined;
   /** When the application's session ends anyway; the index forgets it then. */
@@ -35,6 +41,19 @@ export interface SessionIndex {
   byPerson(person: string, notAfter?: number): string[] | Promise<string[]>;
   byEmail(email: string, notAfter?: number): string[] | Promise<string[]>;
   byIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]>;
+  /**
+   * Optional: every session of each person (or, for a row with no person, each email) that holds a
+   * session under this provider session, and that provider session's own sessions. The receiver uses
+   * it for an account-wide event that names only a provider session. Without it, or when it answers
+   * `undefined`, the receiver finds the owners among the sessions it tracked itself.
+   */
+  byOwnersOfIdpSession?(idpSession: string, notAfter?: number): string[] | Promise<string[]> | undefined;
+  /**
+   * Optional: removes a row a lookup reported it could not open ({@link SessionLookupMiss.unreadable}),
+   * only while it still carries that sign-in marker. Answers whether it removed it, or `undefined`
+   * when it cannot remove such rows at all; the receiver then keeps the event on its retry list.
+   */
+  dropUnreadable?(row: UnreadableRow): boolean | undefined | Promise<boolean | undefined>;
 }
 
 export interface MemorySessionIndexOptions {
@@ -63,6 +82,11 @@ interface Row {
   envelope: CacheEnvelope;
   /** When the session was tracked, epoch milliseconds. */
   createdAt: number;
+  /**
+   * The sign-in this row was made for: random, written once when a sign-in creates the row, and kept
+   * when the same session is added again (a re-seal). Read without opening the row.
+   */
+  marker: string;
   expiresAt?: number;
   person?: string;
   email?: string;
@@ -86,12 +110,21 @@ const NAMESPACE = 'ssf-session-index';
  * A lookup that reached a row this process cannot open (a key id it does not hold). `found` are the
  * sessions of the rows that did open, so they can still be ended; the rest are left for another try.
  */
+/** A row a lookup could not open: its slot and its sign-in marker, both from the row's clear metadata. */
+export interface UnreadableRow {
+  slot: string;
+  marker: string;
+}
+
 export class SessionLookupMiss extends GnapError {
   readonly found: string[];
+  /** The rows it could not open, kept as they were. */
+  readonly unreadable: UnreadableRow[];
 
-  constructor(found: string[]) {
+  constructor(found: string[], unreadable: UnreadableRow[] = []) {
     super('cache_key_unavailable', 'a session index row is sealed under a key this process does not hold');
     this.found = found;
+    this.unreadable = unreadable;
   }
 }
 
@@ -218,17 +251,21 @@ export class MemorySessionIndex implements SessionIndex {
     const slot = this.#slot('local', session.localId);
     // Sealed first: a key provider that fails then leaves every row, the old one of this session too, as it was.
     const envelope = sealEntry(this.#key, NAMESPACE, slot, Buffer.from(session.localId, 'utf8'));
-    const email = session.email?.toLowerCase();
+    // An email is matched only when verified.
+    const email = session.emailVerified === true ? session.email?.toLowerCase() : undefined;
     const person = session.person ? this.#slot('person', session.person) : undefined;
     const mail = email ? this.#slot('email', email) : undefined;
     const sid = session.idpSession ? this.#slot('sid', session.idpSession) : undefined;
-    // Added again for the same session: the row keeps the time it was first added.
-    const createdAt = store.rows.get(slot)?.createdAt ?? this.#now();
+    // Added again for the same session: the row keeps the time it was first added, and its sign-in.
+    const before = store.rows.get(slot);
+    const createdAt = before?.createdAt ?? this.#now();
+    const marker = before?.marker ?? randomBytes(12).toString('base64url');
     this.#drop(slot);
     this.#makeRoom();
     const row: Row = {
       envelope,
       createdAt,
+      marker,
       ...(session.expiresAt ? { expiresAt: session.expiresAt.getTime() } : {}),
       ...(person ? { person } : {}),
       ...(mail ? { email: mail } : {}),
@@ -251,7 +288,7 @@ export class MemorySessionIndex implements SessionIndex {
   #find(map: Map<string, Set<string>>, key: string, notAfter?: number): string[] {
     const now = this.#now();
     const out: string[] = [];
-    let unreadable = false;
+    const unreadable: UnreadableRow[] = [];
     for (const slot of [...(map.get(key) ?? [])]) {
       const row = this.#store.rows.get(slot);
       if (!row || (row.expiresAt !== undefined && row.expiresAt <= now)) {
@@ -261,14 +298,17 @@ export class MemorySessionIndex implements SessionIndex {
       if (notAfter !== undefined && wholeSecond(row.createdAt) > notAfter) continue;
       // A provider error throws (cache_key_unavailable) and drops nothing.
       const opened = openEntryResult(this.#key, NAMESPACE, slot, row.envelope);
-      // Only a row that does not authenticate is dropped. An unknown key id keeps the row (another
-      // process may hold that key, during a rotation), and the lookup reports that it could not read it.
-      if (opened.kind === 'invalid') this.#drop(slot);
-      if (opened.kind === 'unknown-kid') unreadable = true;
-      if (opened.kind !== 'ok') continue;
+      // A row it cannot open (an unknown key id, or one that does not authenticate under the key of
+      // that id here) is kept: another process may hold the key. The lookup reports it, with its
+      // slot and sign-in marker, so the event is delivered again; past the redelivery bound the
+      // receiver removes it by that marker (dropUnreadable).
+      if (opened.kind !== 'ok') {
+        unreadable.push({ slot, marker: row.marker });
+        continue;
+      }
       out.push(opened.plain.toString('utf8'));
     }
-    if (unreadable) throw new SessionLookupMiss(out);
+    if (unreadable.length) throw new SessionLookupMiss(out, unreadable);
     return out;
   }
 
@@ -282,6 +322,44 @@ export class MemorySessionIndex implements SessionIndex {
 
   byIdpSession(idpSession: string, notAfter?: number): string[] {
     return this.#find(this.#store.byIdpSession, this.#slot('sid', idpSession), notAfter);
+  }
+
+  byOwnersOfIdpSession(idpSession: string, notAfter?: number): string[] {
+    const now = this.#now();
+    const sid = this.#slot('sid', idpSession);
+    const owners: Array<[Map<string, Set<string>>, string]> = [[this.#store.byIdpSession, sid]];
+    // The owners come from each row's metadata: nothing is opened to find them.
+    for (const slot of this.#store.byIdpSession.get(sid) ?? []) {
+      const row = this.#store.rows.get(slot);
+      if (!row || (row.expiresAt !== undefined && row.expiresAt <= now)) continue;
+      if (notAfter !== undefined && wholeSecond(row.createdAt) > notAfter) continue;
+      if (row.person) owners.push([this.#store.byPerson, row.person]);
+      else if (row.email) owners.push([this.#store.byEmail, row.email]);
+    }
+    const out = new Set<string>();
+    const unreadable = new Map<string, UnreadableRow>();
+    for (const [map, key] of owners) {
+      try {
+        for (const id of this.#find(map, key, notAfter)) out.add(id);
+      } catch (err) {
+        if (!(err instanceof SessionLookupMiss)) throw err;
+        for (const id of err.found) out.add(id);
+        for (const one of err.unreadable) unreadable.set(one.slot, one);
+      }
+    }
+    if (unreadable.size) throw new SessionLookupMiss([...out], [...unreadable.values()]);
+    return [...out];
+  }
+
+  /**
+   * Removes a row this process cannot open, only while it still carries `marker`: a row made since
+   * by a new sign-in (a new marker, even in the same slot) is kept. Answers whether it removed it.
+   */
+  dropUnreadable(row: UnreadableRow): boolean {
+    const current = this.#store.rows.get(row.slot);
+    if (!current || current.marker !== row.marker) return false;
+    this.#drop(row.slot);
+    return true;
   }
 }
 
@@ -304,11 +382,12 @@ export class HashedSessionIndex implements SessionIndex {
   }
 
   add(session: TrackedSession): void | Promise<void> {
-    const email = session.email?.toLowerCase();
+    // An email is matched only when verified.
+    const email = session.emailVerified === true ? session.email?.toLowerCase() : undefined;
     return this.#inner.add({
       localId: session.localId,
       ...(session.person ? { person: this.#slot('person', session.person) } : {}),
-      ...(email ? { email: this.#slot('email', email) } : {}),
+      ...(email ? { email: this.#slot('email', email), emailVerified: true } : {}),
       ...(session.idpSession ? { idpSession: this.#slot('sid', session.idpSession) } : {}),
       ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     });
@@ -329,14 +408,25 @@ export class HashedSessionIndex implements SessionIndex {
   byIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]> {
     return this.#inner.byIdpSession(this.#slot('sid', idpSession), notAfter);
   }
+
+  /** The inner index's; `undefined` (cannot) when it has none. The row's slot is the inner index's own. */
+  dropUnreadable(row: UnreadableRow): boolean | undefined | Promise<boolean | undefined> {
+    return this.#inner.dropUnreadable ? this.#inner.dropUnreadable(row) : undefined;
+  }
+
+  /** The inner index's, when it has one; otherwise `undefined`, and the receiver finds the owners itself. */
+  byOwnersOfIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]> | undefined {
+    return this.#inner.byOwnersOfIdpSession?.(this.#slot('sid', idpSession), notAfter);
+  }
 }
 
 /** What a GNAP subject says about the session, for the index. */
-export function trackedFromPerson(localId: string, person: { sub: string; email?: string | undefined; sid?: string | undefined }, expiresAt?: Date): TrackedSession {
+export function trackedFromPerson(localId: string, person: { sub: string; email?: string | undefined; emailVerified?: boolean | undefined; sid?: string | undefined }, expiresAt?: Date): TrackedSession {
   return {
     localId,
     person: person.sub,
     ...(person.email ? { email: person.email } : {}),
+    ...(person.email && person.emailVerified === true ? { emailVerified: true } : {}),
     ...(person.sid ? { idpSession: person.sid } : {}),
     ...(expiresAt ? { expiresAt } : {}),
   };

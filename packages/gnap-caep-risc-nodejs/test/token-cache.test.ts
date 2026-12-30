@@ -142,6 +142,34 @@ describe('token cache: the sealed memory store', () => {
     assert.equal(cache.get('session-raw-id')?.value.token, 'tok-SECRET');
   });
 
+  it('binds an entry\'s grantedAt and tags into its seal: a store writer who changes either leaves an entry that does not open', () => {
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, backing });
+    cache.set('granted', 'G', undefined, ['person-tag'], 1_000_000);
+    cache.set('tagged', 'T', undefined, ['person-tag', 'other-tag'], 1_000_000);
+    cache.set('untouched', 'U', undefined, ['person-tag'], 1_000_000);
+    const slots = [...backing.keys()];
+    assert.equal(slots.length, 3);
+    const [granted, tagged] = slots as [string, string, string];
+    backing.set(granted, { ...backing.get(granted)!, grantedAt: 9_000_000 });
+    backing.set(tagged, { ...backing.get(tagged)!, tags: ['other-tag'] });
+    assert.equal(cache.get('granted'), undefined, 'a changed grantedAt: does not open');
+    assert.equal(cache.get('tagged'), undefined, 'changed tags: does not open');
+    assert.equal(cache.get('untouched')?.value, 'U');
+  });
+
+  it('keeps its own copy of an entry\'s tags: a caller that changes its array afterwards changes neither the entry nor its seal', () => {
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, backing });
+    const tags = ['person-tag'];
+    cache.set('kept', 'K', undefined, tags, 1_000_000);
+    tags.push('added-later');
+    tags[0] = 'changed';
+    assert.equal(cache.get('kept')?.value, 'K', 'still opens');
+    assert.deepEqual([...backing.values()][0]!.tags, ['person-tag']);
+    assert.equal(cache.deleteTagged('person-tag'), 1);
+  });
+
   it('checks the idle timeout and the absolute lifetime at read, and 0 turns either off', () => {
     let now = 1_000_000;
     const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 100_000, absoluteLifetime: 1_000_000, now: () => now });
@@ -388,7 +416,7 @@ describe('token cache: the sealed memory store', () => {
 
 describe('token cache: the session index', () => {
   const s = (localId: string, person: string, sid?: string): TrackedSession => ({
-    localId, person, email: `${person.toUpperCase()}@Example.com`, ...(sid ? { idpSession: sid } : {}),
+    localId, person, email: `${person.toUpperCase()}@Example.com`, emailVerified: true, ...(sid ? { idpSession: sid } : {}),
   });
 
   it('keys no row by what it names, and finds by subject, email and provider session', () => {
@@ -706,6 +734,48 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     await new Promise((resolve) => setTimeout(resolve, 5));
     gnap.forget({ person: 'bound-flight' }, EVENT.accountDisabled, notAfter);
     assert.ok((await laterRacing).accessToken);
+  });
+
+  it('a bounded forget after an earlier forget still lets a later sign-in\'s rotation in flight finish, and stops an earlier grant\'s', async () => {
+    const gnap = clientOf(stub);
+    const earlier = await signIn(stub, gnap, 'bound-twice');
+    gnap.forget({ person: 'bound-twice' }, EVENT.accountDisabled);
+    const notAfter = Date.now();
+    await nextSecond();
+    const later = await signIn(stub, gnap, 'bound-twice');
+    const earlierRacing = gnap.ensureFresh({ ...earlier, expiresAt: Date.now() + 1000 });
+    const laterRacing = gnap.ensureFresh({ ...later, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'bound-twice' }, EVENT.accountDisabled, notAfter);
+    await assert.rejects(earlierRacing, /ended while/);
+    assert.ok((await laterRacing).accessToken, 'signed in after the bound: its rotation is kept');
+  });
+
+  it('forget() keeps a bounded list of forgets per person, folding the oldest so a rotation is stopped rather than kept', async () => {
+    const gnap = clientOf(stub);
+    const first = await signIn(stub, gnap, 'bound-many');
+    const notAfter = Date.now();
+    const racing = gnap.ensureFresh({ ...first, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'bound-many' }, EVENT.accountDisabled, notAfter);
+    for (let i = 0; i < 20; i += 1) gnap.forget({ person: 'bound-many' }, EVENT.accountDisabled, 0);
+    await assert.rejects(racing, /ended while/, 'the bound that stops it survives every fold');
+  });
+
+  it('an email is matched only when verified: forget() by an unverified email leaves the grant, by its sub ends it', async () => {
+    const gnap = clientOf(stub);
+    const grant = await signIn(stub, gnap, 'unverified-mail');
+    assert.equal(grant.subject?.email, 'unverified-mail@example.test');
+    assert.notEqual(grant.subject?.emailVerified, true);
+    const racing = gnap.ensureFresh({ ...grant, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ email: 'unverified-mail@example.test' }, EVENT.accountDisabled);
+    assert.ok((await racing).accessToken, 'its rotation is kept');
+    const second = await signIn(stub, gnap, 'unverified-mail');
+    const again = gnap.ensureFresh({ ...second, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'unverified-mail' }, EVENT.accountDisabled);
+    await assert.rejects(again, /ended while/);
   });
 
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {

@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, MemorySessionIndex, RandomCacheKeyProvider, SESSION_INDEX_EVICTED, SignalsReceiver, StaticCacheKeyProvider, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
+import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, RandomCacheKeyProvider, SESSION_INDEX_EVICTED, SignalsReceiver, StaticCacheKeyProvider, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -106,7 +106,7 @@ function deliver(stub: Stub, type: string, subId: object, extra: object = {}, op
 }
 
 const session = (localId: string, person: string, sid: string) => ({
-  localId, person: `urn:uuid:${person}`, email: `${person}@example.com`, idpSession: sid,
+  localId, person: `urn:uuid:${person}`, email: `${person}@example.com`, emailVerified: true, idpSession: sid,
 });
 
 describe('the Shared Signals receiver', { concurrency: 1 }, () => {
@@ -131,6 +131,7 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
     }, 'https://i'), { person: 'urn:uuid:a', idpSession: 'S1' });
     assert.deepEqual(subjectOf({ format: 'iss_sub', iss: 'https://other', sub: 'urn:uuid:a' }, 'https://i'), {});
     assert.deepEqual(subjectOf({ format: 'email', email: 'A@x.com' }, 'https://i'), { email: 'A@x.com' });
+    assert.deepEqual(subjectOf({ format: 'opaque', id: 'urn:uuid:a' }, 'https://i'), { person: 'urn:uuid:a' }, 'a bare opaque subject is the person, never a provider session');
   });
 
   it('polls with the GNAP token, ends only the named session, and acknowledges', async () => {
@@ -626,6 +627,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
   });
 
   it('the retry list is applied within a budget of 100 entries per poll, going on from the first not tried, logged once', async () => {
+    let clock = 0;
     const rows = new MemorySessionIndex();
     const ids = Array.from({ length: 150 }, (_, i) => `L-bud-${i}`);
     const failing = new Set(ids);
@@ -636,11 +638,13 @@ describe('the receiver ends exactly the sessions an event names, through a share
     const receiver = new SignalsReceiver({
       transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counting, onEndSessions: () => undefined,
       pollIntervalMs: 60_000, retryWindowMs: 0, log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+      now: () => clock,
     });
     for (const [i, id] of ids.entries()) await receiver.track(session(id, `bud-${i}`, `IDP-BUD-${i}`));
     await receiver.start();
     const jtis = ids.map((_, i) => deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:bud-${i}` }));
-    // Each SET is older than the window of 0, so its first failure refuses it.
+    // A second ahead of every SET's iat, so each is older than the window of 0 and its first failure refuses it.
+    clock = Date.now() + 1000;
     await receiver.pollOnce();
     assert.ok(jtis.every((jti) => stub.queue.has(jti) && !(jti in stub.errs)), 'refused at this poll, sent with the next');
     attempts.length = 0;
@@ -727,6 +731,352 @@ describe('the receiver ends exactly the sessions an event names, through a share
     await receiver.pollOnce();
     receiver.stop();
     assert.deepEqual(removed, ['L-o1'], 'applied from the retry list');
+  });
+
+  it('an account-wide event naming only a provider session ends every session of the person holding it; session-revoked ends only it', async () => {
+    const own = new MemorySessionIndex();
+    // An application's index with no owner lookup: the receiver finds the owners among its own sessions.
+    const plain = {
+      add: (one: Parameters<MemorySessionIndex['add']>[0]) => own.add(one), remove: (id: string) => own.remove(id),
+      byPerson: (p: string, n?: number) => own.byPerson(p, n), byEmail: (e: string, n?: number) => own.byEmail(e, n),
+      byIdpSession: (i: string, n?: number) => own.byIdpSession(i, n),
+    };
+    for (const [name, index] of [['the default index', undefined], ['an index with no owner lookup', plain]] as const) {
+      const ended: string[][] = [];
+      const forgotten: string[] = [];
+      const client = { forget: (one: { person?: string; idpSession?: string }, type?: string) => { forgotten.push(`${type?.split('/').pop()} ${one.person ?? one.idpSession}`); } };
+      const receiver = new SignalsReceiver({
+        transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), pollIntervalMs: 60_000, log: quiet, client,
+        onEndSessions: (ids) => { ended.push([...ids].sort()); }, ...(index ? { sessionIndex: index, cacheKeyProvider: new RandomCacheKeyProvider() } : {}),
+      });
+      await receiver.track(session('L-ps', 'pat', 'IDP-PS'));
+      await receiver.track(session('L-pt', 'pat', 'IDP-PT'));
+      await receiver.track(session('L-pu', 'pat', 'IDP-PU'));
+      await receiver.track(session('L-ov', 'olive', 'IDP-OV'));
+      await receiver.track({ localId: 'L-n1', idpSession: 'IDP-N1' });
+      await receiver.track({ localId: 'L-n2', idpSession: 'IDP-N2' });
+      await receiver.start();
+      deliver(stub, EVENT.sessionRevoked, { format: 'complex', session: { format: 'opaque', id: 'IDP-PU' } });
+      await receiver.pollOnce();
+      deliver(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-PS' } });
+      await receiver.pollOnce();
+      deliver(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-N1' } });
+      await receiver.pollOnce();
+      await receiver.pollOnce();
+      receiver.stop();
+      assert.deepEqual(ended, [['L-pu'], ['L-ps', 'L-pt'], ['L-n1']], `${name}: session-revoked ends only its session, an account event every session of its holder, and a session nobody holds only itself`);
+      assert.deepEqual(forgotten, ['session-revoked IDP-PU', 'account-disabled IDP-PS', 'account-disabled urn:uuid:pat', 'account-disabled IDP-N1'], `${name}: and the person holding it is forgotten too`);
+    }
+  });
+
+  it('an account-wide event whose subject is a bare opaque value matches the person\'s sub only, never a provider session', async () => {
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids].sort()); },
+    });
+    await receiver.track(session('L-op1', 'opal', 'IDP-OP1'));
+    await receiver.track(session('L-op2', 'opal', 'IDP-OP2'));
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'opaque', id: 'IDP-OP1' });
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [], 'a provider session id as a bare opaque subject ends nothing');
+    deliver(stub, EVENT.accountDisabled, { format: 'opaque', id: 'urn:uuid:opal' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended, [['L-op1', 'L-op2']], 'the person\'s sub ends that person\'s sessions');
+  });
+
+  /** A receiver's index under k1, and a writer sharing its rows under `writer` (another key, or other bytes for k1). */
+  function unreadablePair(writer: 'k2' | 'foreign') {
+    const k1 = randomBytes(32);
+    const indexKey = randomBytes(32);
+    const own = new MemorySessionIndex({ cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+    const other = writer === 'k2'
+      ? new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', indexKey)
+      : new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', indexKey);
+    return { own, writer: new MemorySessionIndex({ sharedWith: own, cacheKeyProvider: other }) };
+  }
+
+  it('within the bound a row it cannot open is kept: the readable one is ended, the SET is not acknowledged', async () => {
+    const { own, writer } = unreadablePair('foreign');
+    writer.add(session('L-ua2', 'uma', 'IDP-UA2'));
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: own, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids]); },
+    });
+    await receiver.track(session('L-ua1', 'uma', 'IDP-UA1'));
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:uma' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended[0], ['L-ua1'], 'the session it could read is reported');
+    assert.equal(own.size, 1, 'the row under a key it cannot authenticate is kept');
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'and the SET is delivered again');
+  });
+
+  it('past the bound the retry removes the row captured at the first failure while its sign-in marker is unchanged, after a re-seal too', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-ub1', 'ula', 'IDP-UB1'));
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: own, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ula' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    assert.equal(own.size, 1, 'not removed at the first failure');
+    writer.add(session('L-ub1', 'ula', 'IDP-UB1'));
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.ok(jti in stub.errs, 'refused, and retried by the receiver');
+    assert.equal(own.size, 0, 'the captured row, re-sealed under the same sign-in, is removed by the retry');
+  });
+
+  it('past the bound the retry keeps a row a new sign-in made since, in the same slot or a new one', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-uc1', 'una', 'IDP-UC1'));
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: own, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:una' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    writer.remove('L-uc1');
+    writer.add(session('L-uc1', 'una', 'IDP-UC1'));
+    writer.add(session('L-uc2', 'una', 'IDP-UC2'));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(writer.byPerson('urn:uuid:una').sort(), ['L-uc1', 'L-uc2'], 'both kept');
+  });
+
+  /** `index` with its person lookups counted, and failing while `broken.on`; dropUnreadable passed through. */
+  function countedIndex(index: MemorySessionIndex, broken = { on: false }) {
+    const calls = { byPerson: 0 };
+    return {
+      calls, broken,
+      index: {
+        add: (one: Parameters<MemorySessionIndex['add']>[0]) => index.add(one), remove: (id: string) => index.remove(id),
+        byPerson: (p: string, n?: number) => {
+          calls.byPerson += 1;
+          if (broken.on) throw new Error('store down');
+          return index.byPerson(p, n);
+        },
+        byEmail: (e: string, n?: number) => index.byEmail(e, n), byIdpSession: (i: string, n?: number) => index.byIdpSession(i, n),
+        dropUnreadable: (row: Parameters<MemorySessionIndex['dropUnreadable']>[0]) => index.dropUnreadable(row),
+      },
+    };
+  }
+
+  it('past the bound, with the person listed at the first failure, a row it cannot open that was not captured is kept and the retry settles', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-ue1', 'ute', 'IDP-UE1'));
+    const counted = countedIndex(own);
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counted.index, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ute' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    writer.add(session('L-ue2', 'ute', 'IDP-UE2'));
+    await receiver.pollOnce();
+    const settled = counted.calls.byPerson;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(writer.byPerson('urn:uuid:ute'), ['L-ue2'], 'the captured row is removed, the newer one kept');
+    assert.equal(counted.calls.byPerson, settled, 'and the retry settled: no lookup after it');
+  });
+
+  it('past the bound, with the person not listed at the first failure, the retry waits for a listing, captures it, then removes by marker', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-uf1', 'uvo', 'IDP-UF1'));
+    const counted = countedIndex(own, { on: true });
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counted.index, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:uvo' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(jti in stub.errs, 'refused, and kept for the retry');
+    const before = counted.calls.byPerson;
+    await receiver.pollOnce();
+    assert.equal(counted.calls.byPerson, before + 1, 'still pending while the person cannot be listed');
+    counted.broken.on = false;
+    await receiver.pollOnce();
+    assert.equal(own.size, 1, 'the first listing is the capture; nothing is removed by it');
+    writer.add(session('L-uf2', 'uvo', 'IDP-UF2'));
+    await receiver.pollOnce();
+    const settled = counted.calls.byPerson;
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(writer.byPerson('urn:uuid:uvo'), ['L-uf2'], 'the captured row is removed by marker, the one made after the listing kept');
+    assert.equal(counted.calls.byPerson, settled, 'and the retry settled');
+  });
+
+  it('a retry-list event past its deadline is dropped unapplied with one line per pass; one just inside it is applied', async () => {
+    const rows = new MemorySessionIndex();
+    const failing = new Set(['L-dl1']);
+    const removed: string[] = [];
+    const index = failingFor(rows, failing, removed);
+    let attempts = 0;
+    const counting = { ...index, remove: (id: string) => { attempts += 1; return index.remove(id); } };
+    const lines: string[] = [];
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counting, pollIntervalMs: 60_000,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+      client: { forget() {}, absoluteLifetime: 10_000 },
+      log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+    });
+    await receiver.track(session('L-dl1', 'dale', 'IDP-DL1'));
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:dale' });
+    clock = Date.now() + 1000;
+    const failedAt = clock;
+    await receiver.pollOnce();
+    // The deadline: the first failure, plus the window (0), the cache's lifetime and 60 seconds.
+    clock = failedAt + 10_000 + 60_000;
+    const before = attempts;
+    await receiver.pollOnce();
+    assert.equal(attempts, before + 1, 'just inside its deadline: applied again');
+    clock += 1;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.equal(attempts, before + 1, 'past it: dropped, not applied');
+    assert.equal(lines.filter((line) => /past their deadline/.test(line)).length, 1, 'one line');
+    assert.ok(lines.every((line) => !line.includes('dale') && !line.includes('L-dl')));
+  });
+
+  it('the hashed wrapper forwards dropUnreadable to the index it wraps', async () => {
+    const calls: unknown[] = [];
+    const inner = {
+      add() {}, remove() {}, byPerson: () => [], byEmail: () => [], byIdpSession: () => [],
+      dropUnreadable: (row: unknown) => { calls.push(row); return true; },
+    };
+    const hashed = new HashedSessionIndex(inner, new RandomCacheKeyProvider());
+    const row = { slot: 'slot-1', marker: 'marker-1' };
+    assert.equal(await hashed.dropUnreadable(row), true);
+    assert.deepEqual(calls, [row]);
+    const without = new HashedSessionIndex({ add() {}, remove() {}, byPerson: () => [], byEmail: () => [], byIdpSession: () => [] }, new RandomCacheKeyProvider());
+    assert.equal(await without.dropUnreadable(row), undefined, 'cannot: not handled');
+  });
+
+  it('past the bound a captured row an index cannot remove keeps the event pending until its deadline drops it', async () => {
+    const app = {
+      calls: 0, add() {}, remove() {}, byEmail: () => [], byIdpSession: () => [],
+      byPerson(): string[] {
+        app.calls += 1;
+        throw new SessionLookupMiss([], [{ slot: 'app-slot', marker: 'app-marker' }]);
+      },
+    };
+    const lines: string[] = [];
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: app, cacheKeyProvider: new RandomCacheKeyProvider(),
+      pollIntervalMs: 60_000, onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+      client: { forget() {}, absoluteLifetime: 10_000 },
+      log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+    });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:noel' });
+    clock = Date.now() + 1000;
+    const failedAt = clock;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    const pending = app.calls;
+    await receiver.pollOnce();
+    assert.equal(app.calls, pending + 1, 'not settled while the captured row is there');
+    clock = failedAt + 10_000 + 60_000 + 1;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.equal(app.calls, pending + 1, 'past its deadline: dropped, not applied');
+    assert.equal(lines.filter((line) => /past their deadline/.test(line)).length, 1);
+  });
+
+  it('dropUnreadable removes a row only while it still carries the marker that was read', () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-ud1', 'uda', 'IDP-UD1'));
+    const missOf = (): SessionLookupMiss => {
+      try {
+        own.byPerson('urn:uuid:uda');
+      } catch (err) {
+        return err as SessionLookupMiss;
+      }
+      throw new Error('no miss');
+    };
+    const read = missOf().unreadable[0]!;
+    writer.remove('L-ud1');
+    writer.add(session('L-ud1', 'uda', 'IDP-UD1'));
+    assert.equal(own.dropUnreadable(read), false, 'the row changed since it was read: not removed');
+    assert.equal(own.size, 1);
+    assert.equal(own.dropUnreadable(missOf().unreadable[0]!), true);
+    assert.equal(own.size, 0);
+  });
+
+  it('an email is matched only when verified: an email event ends only a session whose email_verified was true', async () => {
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids].sort()); },
+    });
+    await receiver.track({ localId: 'L-vm1', person: 'urn:uuid:vim', email: 'vim@example.com', idpSession: 'IDP-VM1' });
+    await receiver.track({ localId: 'L-vf1', person: 'urn:uuid:vif', email: 'vif@example.com', emailVerified: false, idpSession: 'IDP-VF1' });
+    await receiver.track({ localId: 'L-vt1', person: 'urn:uuid:vit', email: 'vit@example.com', emailVerified: true, idpSession: 'IDP-VT1' });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'vim@example.com' });
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'vif@example.com' });
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [], 'a missing or false email_verified: not ended by its email');
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:vim' });
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:vif' });
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'VIT@example.com' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended.flat().sort(), ['L-vf1', 'L-vm1', 'L-vt1'], 'each ended by its sub, and the verified one by its email');
+  });
+
+  it('an application index with no cacheKeyProvider is given an email only when verified, and an unverified session is not ended by email', async () => {
+    const added: Array<{ localId: string; email?: string | undefined }> = [];
+    const app = {
+      add: (one: { localId: string; email?: string | undefined }) => { added.push({ localId: one.localId, ...('email' in one ? { email: one.email } : {}) }); },
+      remove() {}, byPerson: () => [], byIdpSession: () => [],
+      // An answer that still names the unverified session, as an index with older rows might.
+      byEmail: () => ['L-wu1', 'L-wv1'],
+    };
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: app, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids].sort()); },
+    });
+    await receiver.track({ localId: 'L-wu1', person: 'urn:uuid:wu', email: 'shared@example.com', idpSession: 'IDP-WU1' });
+    await receiver.track({ localId: 'L-wv1', person: 'urn:uuid:wv', email: 'shared@example.com', emailVerified: true, idpSession: 'IDP-WV1' });
+    assert.deepEqual(added, [{ localId: 'L-wu1' }, { localId: 'L-wv1', email: 'shared@example.com' }], 'the unverified session is not added under its email');
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'shared@example.com' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended, [['L-wv1']], 'only the verified session is ended by the email');
   });
 
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {

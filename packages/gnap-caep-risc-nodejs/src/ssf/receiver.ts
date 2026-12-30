@@ -21,7 +21,7 @@ import { applicationOf, eventStreamValue, POLICIES_CHANGED_EVENT, wantsEvents, t
 import { trimTrailingSlashes } from '../text.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
-import { HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, type SessionIndex, type TrackedSession } from './session-index.ts';
+import { HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, type SessionIndex, type TrackedSession, type UnreadableRow } from './session-index.ts';
 import { wholeSecond, type CacheKeyProvider } from '../cache.ts';
 
 const POLL_METHOD = 'urn:ietf:rfc:8936';
@@ -48,6 +48,10 @@ const FAILURE_TRACK_SIZE = 10_000;
 const RETRY_BUDGET_ENTRIES = 100;
 /** ...or for this long, whichever comes first; the next poll goes on from the first one not tried. */
 const RETRY_BUDGET_MS = 2_000;
+/** The retry deadline's stand-in for the token cache's absolute lifetime when it is off. */
+const RETRY_LIFETIME_WHEN_OFF_MS = 30 * 24 * 60 * 60_000;
+/** Added to every retry deadline. */
+const RETRY_DEADLINE_SLACK_MS = 60_000;
 
 /** One event of a SET, as it is applied: on its delivery, and again from the retry list. */
 interface PendingEvent {
@@ -57,6 +61,25 @@ interface PendingEvent {
   subject: SubjectRef;
   iat?: number | undefined;
   txn?: string | undefined;
+  /**
+   * On the retry list only: the index rows this event's lookup could not open when it was first
+   * listed (an empty list when it opened them all). The retry removes those, and only while each still
+   * carries the same sign-in marker. `missing` when no lookup has listed the person yet: the first one
+   * that does becomes the capture.
+   */
+  captured?: UnreadableRow[] | 'missing';
+  /**
+   * On the retry list only: when it is dropped unapplied, epoch milliseconds. The SET's first failure
+   * plus `retryWindowMs`, the token cache's absolute lifetime (30 days when that is off) and 60 seconds.
+   */
+  deadline?: number;
+}
+
+/** A SET waiting for redelivery: when it first failed, the event types applied, and the rows each event could not open then. */
+interface Failing {
+  at: number;
+  done: Set<string>;
+  captured: Map<string, UnreadableRow[]>;
 }
 
 /**
@@ -68,6 +91,8 @@ class Redeliver extends Error {
   pending: PendingEvent[] = [];
   /** The event types of the SET that were applied before this one failed. */
   done = new Set<string>();
+  /** The index rows the failing event's lookup could not open; `undefined` when the lookup listed nothing. */
+  captured: UnreadableRow[] | undefined;
 }
 
 /**
@@ -135,7 +160,11 @@ export interface SignalsReceiverOptions {
    * person (or provider session) it names is not handed a new token afterwards. Pass the client
    * whose grants the tracked sessions hold.
    */
-  client?: { forget(subject: SubjectRef, eventType?: string, notAfter?: number): void };
+  client?: {
+    forget(subject: SubjectRef, eventType?: string, notAfter?: number): void;
+    /** The token cache's absolute lifetime, in milliseconds (`0`: off); bounds how long a signal is retried. */
+    readonly absoluteLifetime?: number;
+  };
   /** A description of the stream, shown at the transmitter. */
   description?: string;
   /** How long to wait between polls when nothing was waiting, in milliseconds. Default 5000. */
@@ -222,9 +251,9 @@ export class SignalsReceiver {
   /** SET `jti`s already handled, oldest first, so a redelivery is acknowledged and not applied again. */
   readonly #applied = new Set<string>();
   /** SETs left for redelivery: when each first failed, and the event types of it already applied. Oldest first. */
-  readonly #failing = new Map<string, { at: number; done: Set<string> }>();
+  readonly #failing = new Map<string, Failing>();
   /** SETs pushed out of {@link #failing} by its bound: past their window, whenever they come again. Oldest first. */
-  readonly #overdue = new Map<string, { at: number; done: Set<string> }>();
+  readonly #overdue = new Map<string, Failing>();
   /** Whether the retry budget's log line has been written since the list last fitted in one budget. */
   #budgetLogged = false;
   /** Events of refused SETs, applied again at the start of every poll until they succeed. Oldest first. */
@@ -336,7 +365,9 @@ export class SignalsReceiver {
     // Tracked again (a refresh of the same sign-in): it keeps the time it was first tracked.
     this.#trackedAt.set(session.localId, replacedAt ?? (this.#options.now ?? Date.now)());
     try {
-      await this.#index.add(session);
+      // An email is matched only when verified: an index is given one only then.
+      const { email: _email, ...unmailed } = session;
+      await this.#index.add(session.emailVerified === true ? session : unmailed);
     } catch (err) {
       if (this.#tracked.get(session.localId) === session) {
         if (replaced) {
@@ -610,13 +641,17 @@ export class SignalsReceiver {
     // A SET issued longer ago than the window is past it whether or not this receiver saw it fail before.
     const iat = err.pending.find((one) => one.iat !== undefined)?.iat;
     const stale = iat !== undefined && now - iat * 1000 > window;
-    const failing = this.#failing.get(jti) ?? overdue ?? (stale ? { at: now, done: err.done } : undefined);
+    const first = (): Failing => ({
+      at: now, done: err.done,
+      captured: new Map(err.captured === undefined ? [] : [[err.pending[0]?.type ?? '', err.captured]]),
+    });
+    const failing = this.#failing.get(jti) ?? overdue ?? (stale ? first() : undefined);
     if (stale && !this.#failing.has(jti) && !overdue) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is refused and retried by the receiver');
     }
     if (!failing) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is left for redelivery and retried');
-      this.#failing.set(jti, { at: now, done: err.done });
+      this.#failing.set(jti, first());
       const max = this.#options.failureTrackSize ?? FAILURE_TRACK_SIZE;
       while (this.#failing.size > max) {
         // Pushed out, but not forgotten: a later failure of it is past its window, not given a new one.
@@ -628,13 +663,24 @@ export class SignalsReceiver {
       return;
     }
     failing.done = err.done;
+    // What a later event of the SET could not open is captured at its own first failure.
+    const type = err.pending[0]?.type;
+    // The first delivery that manages to list the person makes the capture.
+    if (type !== undefined && !failing.captured.has(type) && err.captured !== undefined) failing.captured.set(type, err.captured);
     if (!overdue && !stale && now - failing.at < window) return;
     this.#failing.delete(jti);
     this.#overdue.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: 'the signal could not be applied; it is retried by the receiver' };
     // A retry ends nothing newer than the SET's first failure, whatever its iat says (or when it has none).
     const failedAt = Math.floor(failing.at / 1000);
-    for (const event of err.pending) this.#remember({ ...event, iat: Math.min(event.iat ?? failedAt, failedAt) });
+    // Past the token cache's absolute lifetime nothing the event could end is still held.
+    const lifetime = this.#options.client?.absoluteLifetime || RETRY_LIFETIME_WHEN_OFF_MS;
+    const deadline = failing.at + window + lifetime + RETRY_DEADLINE_SLACK_MS;
+    for (const event of err.pending) {
+      this.#remember({
+        ...event, iat: Math.min(event.iat ?? failedAt, failedAt), captured: failing.captured.get(event.type) ?? 'missing', deadline,
+      });
+    }
   }
 
   #remember(event: PendingEvent): void {
@@ -656,6 +702,12 @@ export class SignalsReceiver {
   async #retryEvents(): Promise<void> {
     const now = this.#options.now ?? Date.now;
     const started = now();
+    // Past its deadline an event is dropped, not applied: one line per pass that drops any.
+    const live = this.#retryList.filter((one) => one.deadline === undefined || one.deadline >= started);
+    if (live.length !== this.#retryList.length) {
+      this.#retryList.splice(0, this.#retryList.length, ...live);
+      this.#options.log.error('ssf: signals on the retry list past their deadline were dropped unapplied');
+    }
     const count = this.#retryList.length;
     for (let tried = 0; tried < count; tried += 1) {
       if (tried >= RETRY_BUDGET_ENTRIES || now() - started >= RETRY_BUDGET_MS) {
@@ -734,6 +786,17 @@ export class SignalsReceiver {
    * and kept rotations from at or before it, plus `retryClockSkewMs`.
    */
   async #apply(item: PendingEvent, cutoff?: number): Promise<void> {
+    const state: { listed?: UnreadableRow[] } = {};
+    try {
+      await this.#applyListed(item, cutoff, state);
+    } catch (err) {
+      // A failure after the lookup listed the person carries what it could not open (or nothing).
+      if (err instanceof Redeliver && err.captured === undefined) err.captured = state.listed;
+      throw err;
+    }
+  }
+
+  async #applyListed(item: PendingEvent, cutoff: number | undefined, state: { listed?: UnreadableRow[] }): Promise<void> {
     const { jti, type, body, subject } = item;
     // One bound for every comparison: the index lookups, the client's kept rotations and this receiver's own sessions.
     const notAfter = cutoff !== undefined
@@ -743,11 +806,39 @@ export class SignalsReceiver {
     let sessions: string[];
     try {
       sessions = await this.#store(`looking up the sessions of ${type}`, () => this.#sessionsFor(type, subject, notAfter));
+      state.listed = [];
+      // A retry whose capture was missing: this first listing is it, and it held every row.
+      if (item.captured === 'missing') item.captured = [];
     } catch (err) {
-      const found = err instanceof Redeliver && err.cause instanceof SessionLookupMiss ? err.cause.found : undefined;
-      if (!found) throw err;
-      missed = err as Redeliver;
-      sessions = found;
+      const miss = err instanceof Redeliver && err.cause instanceof SessionLookupMiss ? err.cause : undefined;
+      if (!miss) throw err;
+      sessions = miss.found;
+      state.listed = miss.unreadable;
+      const index = this.#index;
+      const drop = index.dropUnreadable ? (row: UnreadableRow) => index.dropUnreadable!(row) : undefined;
+      if (item.captured === 'missing') {
+        // A retry whose capture was missing: this first listing becomes the capture, and the rows it
+        // could not open are removed by marker at a later retry, not now.
+        item.captured = miss.unreadable;
+        missed = err as Redeliver;
+        missed.captured = miss.unreadable;
+      } else if (item.captured !== undefined) {
+        // Past the redelivery bound: the rows captured at the first failure go, each only while it
+        // still carries the sign-in marker it had then. Any other row it cannot open (a sign-in since,
+        // or a row it did not capture) is kept, and does not hold the event back. A captured row the
+        // index cannot remove at all (no dropUnreadable, or one that answers undefined) keeps the
+        // event on the retry list until it is removed or the event's deadline drops it.
+        const captured = new Set(item.captured.map((one) => `${one.slot}\u0000${one.marker}`));
+        let unhandled = false;
+        for (const one of miss.unreadable) {
+          if (!captured.has(`${one.slot}\u0000${one.marker}`)) continue;
+          if ((drop ? await drop(one) : undefined) === undefined) unhandled = true;
+        }
+        if (unhandled) missed = err as Redeliver;
+      } else {
+        missed = err as Redeliver;
+        missed.captured = miss.unreadable;
+      }
     }
     if (notAfter !== undefined) sessions = sessions.filter((id) => wholeSecond(this.#trackedAt.get(id) ?? -Infinity) <= notAfter);
     const ending = this.#options.endOn.includes(type);
@@ -755,8 +846,12 @@ export class SignalsReceiver {
       // Before the application ends its sessions: a rotation of theirs in flight is not kept. Only a
       // session-revoked is narrowed to its provider session; every other event names the person.
       const client = this.#options.client;
-      const named = type === EVENT.sessionRevoked ? subject : this.#personOf(subject);
-      await this.#store(`forgetting the subject of ${type}`, () => client.forget(named, type, notAfter));
+      // A subject naming only a provider session: the people found to hold it are forgotten too.
+      const sidOnly = type !== EVENT.sessionRevoked && !subject.person && !subject.email && !!subject.idpSession;
+      const named = type === EVENT.sessionRevoked
+        ? [subject]
+        : [this.#personOf(subject), ...(sidOnly ? this.#ownersTracked(sessions) : [])];
+      for (const one of named) await this.#store(`forgetting the subject of ${type}`, () => client.forget(one, type, notAfter));
     }
     const ends = ending && sessions.length > 0;
     const event: SignalEvent = { type, payload: body, subject, jti, sessions, ended: ends, iat: item.iat, txn: item.txn };
@@ -829,9 +924,73 @@ export class SignalsReceiver {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
     if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession, notAfter);
     if (subject.person) return this.#index.byPerson(subject.person, notAfter);
-    if (subject.email) return this.#index.byEmail(subject.email, notAfter);
-    if (subject.idpSession) return this.#index.byIdpSession(subject.idpSession, notAfter);
+    if (subject.email) return this.#byEmail(subject.email, notAfter);
+    if (subject.idpSession) return this.#ownersOf(subject.idpSession, notAfter);
     return [];
+  }
+
+  /**
+   * The index's answer by email, without any session this receiver tracked whose email was not
+   * verified: an email is matched only when verified. A session another process tracked is kept, as
+   * the index answers it.
+   */
+  async #byEmail(email: string, notAfter?: number): Promise<string[]> {
+    const verifiedOnly = (ids: string[]): string[] => ids.filter((id) => {
+      const one = this.#tracked.get(id);
+      return !one || one.emailVerified === true;
+    });
+    try {
+      return verifiedOnly(await this.#index.byEmail(email, notAfter));
+    } catch (err) {
+      if (err instanceof SessionLookupMiss) throw new SessionLookupMiss(verifiedOnly(err.found), err.unreadable);
+      throw err;
+    }
+  }
+
+  /**
+   * An account-wide event that names only a provider session: every session of each person who holds
+   * a session under it, and its own sessions. With no owner found, only its own sessions.
+   */
+  async #ownersOf(idpSession: string, notAfter?: number): Promise<string[]> {
+    const index = this.#index;
+    const viaIndex = await index.byOwnersOfIdpSession?.(idpSession, notAfter);
+    if (viaIndex !== undefined) return viaIndex;
+    const out = new Set<string>();
+    const unreadable = new Map<string, UnreadableRow>();
+    let miss: SessionLookupMiss | undefined;
+    const collect = async (lookup: () => string[] | Promise<string[]>): Promise<void> => {
+      try {
+        for (const id of await lookup()) out.add(id);
+      } catch (err) {
+        if (!(err instanceof SessionLookupMiss)) throw err;
+        for (const id of err.found) out.add(id);
+        for (const one of err.unreadable) unreadable.set(one.slot, one);
+        miss = err;
+      }
+    };
+    await collect(() => index.byIdpSession(idpSession, notAfter));
+    for (const owner of this.#ownersTracked([...out])) {
+      if (owner.person) await collect(() => index.byPerson(owner.person!, notAfter));
+      else if (owner.email) await collect(() => this.#byEmail(owner.email!, notAfter));
+    }
+    if (miss) throw new SessionLookupMiss([...out], [...unreadable.values()]);
+    return [...out];
+  }
+
+  /** The people (or, with no person, the emails) of the sessions among `ids` this receiver tracked. */
+  #ownersTracked(ids: string[]): SubjectRef[] {
+    const seen = new Set<string>();
+    const out: SubjectRef[] = [];
+    for (const id of ids) {
+      const one = this.#tracked.get(id);
+      const owner: SubjectRef | undefined = one?.person ? { person: one.person } : one?.email && one.emailVerified === true ? { email: one.email } : undefined;
+      if (!owner) continue;
+      const key = JSON.stringify(owner);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(owner);
+    }
+    return out;
   }
 
   /** Asks the transmitter for a verification event (SSF 1.0 section 8.1.4.2). */
@@ -864,7 +1023,7 @@ export class SignalsReceiver {
       if (!iss) return undefined;
       return { format: 'iss_sub', iss, sub: session.person };
     }
-    if (session.email) return { format: 'email', email: session.email.toLowerCase() };
+    if (session.email && session.emailVerified === true) return { format: 'email', email: session.email.toLowerCase() };
     return undefined;
   }
 

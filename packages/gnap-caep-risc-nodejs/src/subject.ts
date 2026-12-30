@@ -17,6 +17,8 @@ export interface Person {
    */
   uid?: string;
   email?: string;
+  /** True only when the claims carry `email_verified: true`. An email is matched only when verified. */
+  emailVerified?: boolean;
   name?: string;
   preferredUsername?: string;
   /** The provider session, from `sid` or `session_id`. */
@@ -117,6 +119,7 @@ export async function personFrom(subject: unknown, check: SubjectCheck): Promise
     ...(iss ? { iss } : {}),
     ...(uid ? { uid } : {}),
     ...(email ? { email } : {}),
+    ...(email && claims.email_verified === true ? { emailVerified: true } : {}),
     ...(name ? { name } : {}),
     ...(preferredUsername ? { preferredUsername } : {}),
     ...(sid ? { sid } : {}),

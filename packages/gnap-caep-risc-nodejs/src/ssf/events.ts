@@ -94,7 +94,8 @@ function simple(id: Record<string, unknown> | undefined, issuer: string): { sub?
 
 /**
  * Reads an event's subject: SSF 1.0's `sub_id` claim, or (deprecated) a `subject` member of the event
- * itself. A complex subject's `user` names the person and its `session` the provider session.
+ * itself. A complex subject's `user` names the person and its `session` the provider session. A
+ * subject that is only `opaque` is the person's `sub`, and is never read as a provider session.
  */
 export function subjectOf(subId: unknown, issuer: string): SubjectRef {
   if (!subId || typeof subId !== 'object') return {};
@@ -111,7 +112,9 @@ export function subjectOf(subId: unknown, issuer: string): SubjectRef {
     return out;
   }
   const one = simple(id, issuer);
-  if (one.sub) out.person = one.sub;
+  // An opaque subject on its own is the person's identifier, never a provider session (RFC 9493 gives it no other meaning).
+  const person = one.sub ?? one.opaque;
+  if (person) out.person = person;
   if (one.email) out.email = one.email;
   return out;
 }

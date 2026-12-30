@@ -35,7 +35,7 @@ export { createSelfSignedKeyPair } from './x509.ts';
 export { SESSION_INDEX_EVICTED, SignalsReceiver } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions, SignedRequest } from './ssf/receiver.ts';
 export { HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, trackedFromPerson } from './ssf/session-index.ts';
-export type { MemorySessionIndexOptions, SessionEvictedListener, SessionIndex, TrackedSession } from './ssf/session-index.ts';
+export type { MemorySessionIndexOptions, SessionEvictedListener, SessionIndex, TrackedSession, UnreadableRow } from './ssf/session-index.ts';
 export {
   RandomCacheKeyProvider, StaticCacheKeyProvider, slotKey, sealEntry, openEntry, cacheAad,
   DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME,
