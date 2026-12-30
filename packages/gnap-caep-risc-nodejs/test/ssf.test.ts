@@ -732,6 +732,42 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.deepEqual(removed, ['L-o1'], 'applied from the retry list');
   });
 
+  it('an account-wide event naming only a provider session ends every session of the person holding it; session-revoked ends only it', async () => {
+    const own = new MemorySessionIndex();
+    // An application's index with no owner lookup: the receiver finds the owners among its own sessions.
+    const plain = {
+      add: (one: Parameters<MemorySessionIndex['add']>[0]) => own.add(one), remove: (id: string) => own.remove(id),
+      byPerson: (p: string, n?: number) => own.byPerson(p, n), byEmail: (e: string, n?: number) => own.byEmail(e, n),
+      byIdpSession: (i: string, n?: number) => own.byIdpSession(i, n),
+    };
+    for (const [name, index] of [['the default index', undefined], ['an index with no owner lookup', plain]] as const) {
+      const ended: string[][] = [];
+      const forgotten: string[] = [];
+      const client = { forget: (one: { person?: string; idpSession?: string }, type?: string) => { forgotten.push(`${type?.split('/').pop()} ${one.person ?? one.idpSession}`); } };
+      const receiver = new SignalsReceiver({
+        transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), pollIntervalMs: 60_000, log: quiet, client,
+        onEndSessions: (ids) => { ended.push([...ids].sort()); }, ...(index ? { sessionIndex: index, cacheKeyProvider: new RandomCacheKeyProvider() } : {}),
+      });
+      await receiver.track(session('L-ps', 'pat', 'IDP-PS'));
+      await receiver.track(session('L-pt', 'pat', 'IDP-PT'));
+      await receiver.track(session('L-pu', 'pat', 'IDP-PU'));
+      await receiver.track(session('L-ov', 'olive', 'IDP-OV'));
+      await receiver.track({ localId: 'L-n1', idpSession: 'IDP-N1' });
+      await receiver.track({ localId: 'L-n2', idpSession: 'IDP-N2' });
+      await receiver.start();
+      deliver(stub, EVENT.sessionRevoked, { format: 'complex', session: { format: 'opaque', id: 'IDP-PU' } });
+      await receiver.pollOnce();
+      deliver(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-PS' } });
+      await receiver.pollOnce();
+      deliver(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-N1' } });
+      await receiver.pollOnce();
+      await receiver.pollOnce();
+      receiver.stop();
+      assert.deepEqual(ended, [['L-pu'], ['L-ps', 'L-pt'], ['L-n1']], `${name}: session-revoked ends only its session, an account event every session of its holder, and a session nobody holds only itself`);
+      assert.deepEqual(forgotten, ['session-revoked IDP-PU', 'account-disabled IDP-PS', 'account-disabled urn:uuid:pat', 'account-disabled IDP-N1'], `${name}: and the person holding it is forgotten too`);
+    }
+  });
+
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
     let failing = true;
     const rows = new MemorySessionIndex();

@@ -35,6 +35,13 @@ export interface SessionIndex {
   byPerson(person: string, notAfter?: number): string[] | Promise<string[]>;
   byEmail(email: string, notAfter?: number): string[] | Promise<string[]>;
   byIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]>;
+  /**
+   * Optional: every session of each person (or, for a row with no person, each email) that holds a
+   * session under this provider session, and that provider session's own sessions. The receiver uses
+   * it for an account-wide event that names only a provider session. Without it, or when it answers
+   * `undefined`, the receiver finds the owners among the sessions it tracked itself.
+   */
+  byOwnersOfIdpSession?(idpSession: string, notAfter?: number): string[] | Promise<string[]> | undefined;
 }
 
 export interface MemorySessionIndexOptions {
@@ -283,6 +290,33 @@ export class MemorySessionIndex implements SessionIndex {
   byIdpSession(idpSession: string, notAfter?: number): string[] {
     return this.#find(this.#store.byIdpSession, this.#slot('sid', idpSession), notAfter);
   }
+
+  byOwnersOfIdpSession(idpSession: string, notAfter?: number): string[] {
+    const now = this.#now();
+    const sid = this.#slot('sid', idpSession);
+    const owners: Array<[Map<string, Set<string>>, string]> = [[this.#store.byIdpSession, sid]];
+    // The owners come from each row's metadata: nothing is opened to find them.
+    for (const slot of this.#store.byIdpSession.get(sid) ?? []) {
+      const row = this.#store.rows.get(slot);
+      if (!row || (row.expiresAt !== undefined && row.expiresAt <= now)) continue;
+      if (notAfter !== undefined && wholeSecond(row.createdAt) > notAfter) continue;
+      if (row.person) owners.push([this.#store.byPerson, row.person]);
+      else if (row.email) owners.push([this.#store.byEmail, row.email]);
+    }
+    const out = new Set<string>();
+    let miss: SessionLookupMiss | undefined;
+    for (const [map, key] of owners) {
+      try {
+        for (const id of this.#find(map, key, notAfter)) out.add(id);
+      } catch (err) {
+        if (!(err instanceof SessionLookupMiss)) throw err;
+        miss = err;
+        for (const id of err.found) out.add(id);
+      }
+    }
+    if (miss) throw new SessionLookupMiss([...out]);
+    return [...out];
+  }
 }
 
 /**
@@ -328,6 +362,11 @@ export class HashedSessionIndex implements SessionIndex {
 
   byIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]> {
     return this.#inner.byIdpSession(this.#slot('sid', idpSession), notAfter);
+  }
+
+  /** The inner index's, when it has one; otherwise `undefined`, and the receiver finds the owners itself. */
+  byOwnersOfIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]> | undefined {
+    return this.#inner.byOwnersOfIdpSession?.(this.#slot('sid', idpSession), notAfter);
   }
 }
 

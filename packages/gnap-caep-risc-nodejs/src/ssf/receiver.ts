@@ -755,8 +755,12 @@ export class SignalsReceiver {
       // Before the application ends its sessions: a rotation of theirs in flight is not kept. Only a
       // session-revoked is narrowed to its provider session; every other event names the person.
       const client = this.#options.client;
-      const named = type === EVENT.sessionRevoked ? subject : this.#personOf(subject);
-      await this.#store(`forgetting the subject of ${type}`, () => client.forget(named, type, notAfter));
+      // A subject naming only a provider session: the people found to hold it are forgotten too.
+      const sidOnly = type !== EVENT.sessionRevoked && !subject.person && !subject.email && !!subject.idpSession;
+      const named = type === EVENT.sessionRevoked
+        ? [subject]
+        : [this.#personOf(subject), ...(sidOnly ? this.#ownersTracked(sessions) : [])];
+      for (const one of named) await this.#store(`forgetting the subject of ${type}`, () => client.forget(one, type, notAfter));
     }
     const ends = ending && sessions.length > 0;
     const event: SignalEvent = { type, payload: body, subject, jti, sessions, ended: ends, iat: item.iat, txn: item.txn };
@@ -830,8 +834,52 @@ export class SignalsReceiver {
     if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession, notAfter);
     if (subject.person) return this.#index.byPerson(subject.person, notAfter);
     if (subject.email) return this.#index.byEmail(subject.email, notAfter);
-    if (subject.idpSession) return this.#index.byIdpSession(subject.idpSession, notAfter);
+    if (subject.idpSession) return this.#ownersOf(subject.idpSession, notAfter);
     return [];
+  }
+
+  /**
+   * An account-wide event that names only a provider session: every session of each person who holds
+   * a session under it, and its own sessions. With no owner found, only its own sessions.
+   */
+  async #ownersOf(idpSession: string, notAfter?: number): Promise<string[]> {
+    const index = this.#index;
+    const viaIndex = await index.byOwnersOfIdpSession?.(idpSession, notAfter);
+    if (viaIndex !== undefined) return viaIndex;
+    const out = new Set<string>();
+    let miss: SessionLookupMiss | undefined;
+    const collect = async (lookup: () => string[] | Promise<string[]>): Promise<void> => {
+      try {
+        for (const id of await lookup()) out.add(id);
+      } catch (err) {
+        if (!(err instanceof SessionLookupMiss)) throw err;
+        miss = err;
+        for (const id of err.found) out.add(id);
+      }
+    };
+    await collect(() => index.byIdpSession(idpSession, notAfter));
+    for (const owner of this.#ownersTracked([...out])) {
+      if (owner.person) await collect(() => index.byPerson(owner.person!, notAfter));
+      else if (owner.email) await collect(() => index.byEmail(owner.email!, notAfter));
+    }
+    if (miss) throw new SessionLookupMiss([...out]);
+    return [...out];
+  }
+
+  /** The people (or, with no person, the emails) of the sessions among `ids` this receiver tracked. */
+  #ownersTracked(ids: string[]): SubjectRef[] {
+    const seen = new Set<string>();
+    const out: SubjectRef[] = [];
+    for (const id of ids) {
+      const one = this.#tracked.get(id);
+      const owner: SubjectRef | undefined = one?.person ? { person: one.person } : one?.email ? { email: one.email } : undefined;
+      if (!owner) continue;
+      const key = JSON.stringify(owner);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(owner);
+    }
+    return out;
   }
 
   /** Asks the transmitter for a verification event (SSF 1.0 section 8.1.4.2). */
