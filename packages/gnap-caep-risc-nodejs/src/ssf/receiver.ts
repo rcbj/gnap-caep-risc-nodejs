@@ -820,14 +820,19 @@ export class SignalsReceiver {
         item.captured = miss.unreadable;
         missed = err as Redeliver;
         missed.captured = miss.unreadable;
-      } else if (item.captured !== undefined && drop) {
+      } else if (item.captured !== undefined) {
         // Past the redelivery bound: the rows captured at the first failure go, each only while it
         // still carries the sign-in marker it had then. Any other row it cannot open (a sign-in since,
-        // or a row it did not capture) is kept, and does not hold the event back.
+        // or a row it did not capture) is kept, and does not hold the event back. A captured row the
+        // index cannot remove at all (no dropUnreadable, or one that answers undefined) keeps the
+        // event on the retry list until it is removed or the event's deadline drops it.
         const captured = new Set(item.captured.map((one) => `${one.slot}\u0000${one.marker}`));
+        let unhandled = false;
         for (const one of miss.unreadable) {
-          if (captured.has(`${one.slot}\u0000${one.marker}`)) await drop(one);
+          if (!captured.has(`${one.slot}\u0000${one.marker}`)) continue;
+          if ((drop ? await drop(one) : undefined) === undefined) unhandled = true;
         }
+        if (unhandled) missed = err as Redeliver;
       } else {
         missed = err as Redeliver;
         missed.captured = miss.unreadable;

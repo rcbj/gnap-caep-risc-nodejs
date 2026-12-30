@@ -976,7 +976,40 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.equal(await hashed.dropUnreadable(row), true);
     assert.deepEqual(calls, [row]);
     const without = new HashedSessionIndex({ add() {}, remove() {}, byPerson: () => [], byEmail: () => [], byIdpSession: () => [] }, new RandomCacheKeyProvider());
-    assert.equal(await without.dropUnreadable(row), false);
+    assert.equal(await without.dropUnreadable(row), undefined, 'cannot: not handled');
+  });
+
+  it('past the bound a captured row an index cannot remove keeps the event pending until its deadline drops it', async () => {
+    const app = {
+      calls: 0, add() {}, remove() {}, byEmail: () => [], byIdpSession: () => [],
+      byPerson(): string[] {
+        app.calls += 1;
+        throw new SessionLookupMiss([], [{ slot: 'app-slot', marker: 'app-marker' }]);
+      },
+    };
+    const lines: string[] = [];
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: app, cacheKeyProvider: new RandomCacheKeyProvider(),
+      pollIntervalMs: 60_000, onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+      client: { forget() {}, absoluteLifetime: 10_000 },
+      log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+    });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:noel' });
+    clock = Date.now() + 1000;
+    const failedAt = clock;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    const pending = app.calls;
+    await receiver.pollOnce();
+    assert.equal(app.calls, pending + 1, 'not settled while the captured row is there');
+    clock = failedAt + 10_000 + 60_000 + 1;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.equal(app.calls, pending + 1, 'past its deadline: dropped, not applied');
+    assert.equal(lines.filter((line) => /past their deadline/.test(line)).length, 1);
   });
 
   it('dropUnreadable removes a row only while it still carries the marker that was read', () => {

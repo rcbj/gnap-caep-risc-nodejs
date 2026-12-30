@@ -50,9 +50,10 @@ export interface SessionIndex {
   byOwnersOfIdpSession?(idpSession: string, notAfter?: number): string[] | Promise<string[]> | undefined;
   /**
    * Optional: removes a row a lookup reported it could not open ({@link SessionLookupMiss.unreadable}),
-   * only while it still carries that sign-in marker. Answers whether it removed it.
+   * only while it still carries that sign-in marker. Answers whether it removed it, or `undefined`
+   * when it cannot remove such rows at all; the receiver then keeps the event on its retry list.
    */
-  dropUnreadable?(row: UnreadableRow): boolean | Promise<boolean>;
+  dropUnreadable?(row: UnreadableRow): boolean | undefined | Promise<boolean | undefined>;
 }
 
 export interface MemorySessionIndexOptions {
@@ -408,9 +409,9 @@ export class HashedSessionIndex implements SessionIndex {
     return this.#inner.byIdpSession(this.#slot('sid', idpSession), notAfter);
   }
 
-  /** The inner index's; `false` when it has none. The row's slot is the inner index's own. */
-  dropUnreadable(row: UnreadableRow): boolean | Promise<boolean> {
-    return this.#inner.dropUnreadable ? this.#inner.dropUnreadable(row) : false;
+  /** The inner index's; `undefined` (cannot) when it has none. The row's slot is the inner index's own. */
+  dropUnreadable(row: UnreadableRow): boolean | undefined | Promise<boolean | undefined> {
+    return this.#inner.dropUnreadable ? this.#inner.dropUnreadable(row) : undefined;
   }
 
   /** The inner index's, when it has one; otherwise `undefined`, and the receiver finds the owners itself. */
