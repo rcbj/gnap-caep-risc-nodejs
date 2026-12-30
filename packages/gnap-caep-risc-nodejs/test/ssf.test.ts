@@ -131,6 +131,7 @@ describe('the Shared Signals receiver', { concurrency: 1 }, () => {
     }, 'https://i'), { person: 'urn:uuid:a', idpSession: 'S1' });
     assert.deepEqual(subjectOf({ format: 'iss_sub', iss: 'https://other', sub: 'urn:uuid:a' }, 'https://i'), {});
     assert.deepEqual(subjectOf({ format: 'email', email: 'A@x.com' }, 'https://i'), { email: 'A@x.com' });
+    assert.deepEqual(subjectOf({ format: 'opaque', id: 'urn:uuid:a' }, 'https://i'), { person: 'urn:uuid:a' }, 'a bare opaque subject is the person, never a provider session');
   });
 
   it('polls with the GNAP token, ends only the named session, and acknowledges', async () => {
@@ -766,6 +767,25 @@ describe('the receiver ends exactly the sessions an event names, through a share
       assert.deepEqual(ended, [['L-pu'], ['L-ps', 'L-pt'], ['L-n1']], `${name}: session-revoked ends only its session, an account event every session of its holder, and a session nobody holds only itself`);
       assert.deepEqual(forgotten, ['session-revoked IDP-PU', 'account-disabled IDP-PS', 'account-disabled urn:uuid:pat', 'account-disabled IDP-N1'], `${name}: and the person holding it is forgotten too`);
     }
+  });
+
+  it('an account-wide event whose subject is a bare opaque value matches the person\'s sub only, never a provider session', async () => {
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids].sort()); },
+    });
+    await receiver.track(session('L-op1', 'opal', 'IDP-OP1'));
+    await receiver.track(session('L-op2', 'opal', 'IDP-OP2'));
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'opaque', id: 'IDP-OP1' });
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [], 'a provider session id as a bare opaque subject ends nothing');
+    deliver(stub, EVENT.accountDisabled, { format: 'opaque', id: 'urn:uuid:opal' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended, [['L-op1', 'L-op2']], 'the person\'s sub ends that person\'s sessions');
   });
 
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
