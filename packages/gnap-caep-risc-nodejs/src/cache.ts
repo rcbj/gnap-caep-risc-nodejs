@@ -337,6 +337,8 @@ export interface StoredEntry {
   /** HMAC slots of what may end the entry (a person, a revoked URI), for deletion without opening it. */
   tags?: string[];
   createdAt: number;
+  /** When the value was last written (a rewrite keeps `createdAt`), for {@link SealedMemoryCache.deleteTagged}'s bound. */
+  writtenAt?: number;
   lastUsedAt: number;
   /** When the value itself ends (a token's expiry), epoch milliseconds. */
   expiresAt?: number;
@@ -479,6 +481,7 @@ export class SealedMemoryCache<T> {
       generation: live?.generation ?? randomBytes(8).toString('base64url'),
       version: (live?.version ?? 0) + 1,
       createdAt: live?.createdAt ?? now,
+      writtenAt: now,
       lastUsedAt: now,
       ...(expiresAt !== undefined ? { expiresAt } : {}),
       ...(tags?.length ? { tags } : {}),
@@ -538,11 +541,14 @@ export class SealedMemoryCache<T> {
     return true;
   }
 
-  /** Deletes every entry carrying `tag` (and, with `notAfter`, created at or before it), from the metadata alone. */
+  /**
+   * Deletes every entry carrying `tag` (and, with `notAfter`, last written at or before it, in whole
+   * seconds: a value rewritten since is left alone), from the metadata alone.
+   */
   deleteTagged(tag: string, notAfter?: number): number {
     let count = 0;
     for (const [slot, entry] of this.#map) {
-      if (entry.tags?.includes(tag) && (notAfter === undefined || wholeSecond(entry.createdAt) <= notAfter)) {
+      if (entry.tags?.includes(tag) && (notAfter === undefined || wholeSecond(entry.writtenAt ?? entry.createdAt) <= notAfter)) {
         this.#map.delete(slot);
         count += 1;
       }

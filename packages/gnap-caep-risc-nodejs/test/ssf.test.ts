@@ -600,6 +600,106 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.deepEqual(rows.byPerson('urn:uuid:yara'), ['L-y-between'], 'a session after the failure and before the iat survives');
   });
 
+  it('a SET pushed out of the first-failure list is past its window when it fails again, not given a new one', async () => {
+    const clock = Date.now();
+    const rows = new MemorySessionIndex();
+    const failing = new Set(['L-ea', 'L-eb']);
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing),
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, retryWindowMs: 60_000, failuresRemembered: 1, now: () => clock,
+    });
+    await receiver.track(session('L-ea', 'erin', 'IDP-EA'));
+    await receiver.track(session('L-eb', 'emma', 'IDP-EB'));
+    await receiver.start();
+    const a = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:erin' });
+    await receiver.pollOnce();
+    const b = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:emma' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(a in stub.errs, 'A, pushed out by B, is refused when it fails again, with no time passing');
+    assert.ok(!(b in stub.errs) && !stub.acked.includes(b), 'B is still in its window');
+    failing.clear();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(rows.byPerson('urn:uuid:erin'), [], 'and A was applied again from the retry list');
+  });
+
+  it('the retry list is applied within a budget of 100 entries per poll, going on from the first not tried, logged once', async () => {
+    const rows = new MemorySessionIndex();
+    const ids = Array.from({ length: 150 }, (_, i) => `L-bud-${i}`);
+    const failing = new Set(ids);
+    const attempts: string[] = [];
+    const index = failingFor(rows, failing);
+    const counting = { ...index, remove: (id: string) => { attempts.push(id); return index.remove(id); } };
+    const lines: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counting, onEndSessions: () => undefined,
+      pollIntervalMs: 60_000, retryWindowMs: 0, log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+    });
+    for (const [i, id] of ids.entries()) await receiver.track(session(id, `bud-${i}`, `IDP-BUD-${i}`));
+    await receiver.start();
+    for (let i = 0; i < ids.length; i += 1) deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:bud-${i}` });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.equal(stub.queue.size, 150, 'refused at this poll, sent with the next');
+    attempts.length = 0;
+    await receiver.pollOnce();
+    assert.deepEqual(attempts, ids.slice(0, 100), 'one poll tries exactly the budget');
+    attempts.length = 0;
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(attempts, [...ids.slice(100), ...ids.slice(0, 50)], 'the next goes on after them');
+    assert.equal(lines.filter((line) => /budget/.test(line)).length, 1);
+  });
+
+  it('a SET delivered again after it failed ends nothing tracked after that failure', async () => {
+    let clock = Date.now();
+    const rows = new MemorySessionIndex({ now: () => clock });
+    const failing = new Set(['L-s1']);
+    const removed: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing, removed),
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, now: () => clock,
+    });
+    await receiver.track(session('L-s1', 'sara', 'IDP-S1'));
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:sara' });
+    await receiver.pollOnce();
+    clock += 5 * 60_000;
+    await receiver.track(session('L-s2', 'sara', 'IDP-S2'));
+    failing.clear();
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.ok(stub.acked.includes(jti));
+    assert.deepEqual(removed, ['L-s1']);
+    assert.deepEqual(rows.byPerson('urn:uuid:sara'), ['L-s2']);
+  });
+
+  it('a session tracked again keeps the time it was first tracked, so a late event still ends it', async () => {
+    let clock = Date.now();
+    const rows = new MemorySessionIndex({ now: () => clock });
+    const failing = new Set(['L-q1']);
+    const removed: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing, removed),
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, now: () => clock,
+    });
+    await receiver.track(session('L-q1', 'quinn', 'IDP-Q1'));
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:quinn' });
+    clock += 10 * 60_000;
+    await receiver.track(session('L-q1', 'quinn', 'IDP-Q1'));
+    await receiver.pollOnce();
+    failing.clear();
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.ok(stub.acked.includes(jti));
+    assert.deepEqual(removed, ['L-q1'], 'tracked before the SET, refreshed after it: still ended');
+  });
+
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
     let failing = true;
     const rows = new MemorySessionIndex();

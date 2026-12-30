@@ -658,6 +658,18 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     assert.equal(cache.get('next-second')?.value, 'N');
   });
 
+  it('deleteTagged with a bound leaves an entry rewritten after it, such as a grant rotated again since the event', () => {
+    let now = 7_000_000_000_000;
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, now: () => now });
+    cache.set('kept', 'first', undefined, ['person']);
+    cache.set('old', 'O', undefined, ['person']);
+    now += 10_000;
+    assert.ok(cache.compareAndSet('kept', cache.get('kept')?.version, 'second', undefined, ['person']));
+    assert.equal(cache.deleteTagged('person', 7_000_000_005_000), 1);
+    assert.equal(cache.get('kept')?.value, 'second', 'written after the bound: left alone');
+    assert.equal(cache.get('old'), undefined);
+  });
+
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {
     for (let round = 0; round < 5; round += 1) {
       const gnap = clientOf(stub);

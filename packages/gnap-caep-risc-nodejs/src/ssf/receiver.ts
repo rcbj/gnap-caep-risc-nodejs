@@ -44,6 +44,10 @@ const RETRY_CLOCK_SKEW_MS = 60_000;
 const RETRY_LIST_SIZE = 10_000;
 /** How many SETs that are waiting for redelivery are remembered, with when they first failed. */
 const FAILURES_REMEMBERED = 10_000;
+/** At most this many retry-list entries are tried at one poll... */
+const RETRY_BUDGET_ENTRIES = 100;
+/** ...or for this long, whichever comes first; the next poll goes on from the first one not tried. */
+const RETRY_BUDGET_MS = 2_000;
 
 /** One event of a SET, as it is applied: on its delivery, and again from the retry list. */
 interface PendingEvent {
@@ -154,6 +158,12 @@ export interface SignalsReceiverOptions {
    * revocation. Default 60000; `0` turns the tolerance off.
    */
   retryClockSkewMs?: number;
+  /**
+   * How many SETs waiting for redelivery are remembered with when they first failed. A SET pushed
+   * out of that list is treated as past its window: if it fails again it is refused and its events
+   * go on the retry list at once. Default 10000.
+   */
+  failuresRemembered?: number;
   /** The clock, for the retry window. Tests move it. */
   now?: () => number;
   /** Where the receiver logs. Default console. */
@@ -213,6 +223,10 @@ export class SignalsReceiver {
   readonly #applied = new Set<string>();
   /** SETs left for redelivery: when each first failed, and the event types of it already applied. Oldest first. */
   readonly #failing = new Map<string, { at: number; done: Set<string> }>();
+  /** SETs pushed out of {@link #failing} by its bound: past their window, whenever they come again. Oldest first. */
+  readonly #overdue = new Map<string, { at: number; done: Set<string> }>();
+  /** Whether the retry budget's log line has been written since the list last fitted in one budget. */
+  #budgetLogged = false;
   /** Events of refused SETs, applied again at the start of every poll until they succeed. Oldest first. */
   readonly #retryList: PendingEvent[] = [];
   /** Subjects the transmitter has been told to add, by their JSON. */
@@ -319,7 +333,8 @@ export class SignalsReceiver {
     const replacedAt = this.#trackedAt.get(session.localId);
     // Tracked before the index write, so an untrack racing this one sees it; taken back if the write fails.
     this.#tracked.set(session.localId, session);
-    this.#trackedAt.set(session.localId, (this.#options.now ?? Date.now)());
+    // Tracked again (a refresh of the same sign-in): it keeps the time it was first tracked.
+    this.#trackedAt.set(session.localId, replacedAt ?? (this.#options.now ?? Date.now)());
     try {
       await this.#index.add(session);
     } catch (err) {
@@ -566,6 +581,7 @@ export class SignalsReceiver {
       try {
         await this.#handle(jti, token);
         this.#failing.delete(jti);
+        this.#overdue.delete(jti);
         this.#applied.add(jti);
         if (this.#applied.size > APPLIED_REMEMBERED) this.#applied.delete(this.#applied.values().next().value!);
         this.#ack.push(jti);
@@ -589,16 +605,25 @@ export class SignalsReceiver {
    */
   #deferred(jti: string, err: Redeliver): void {
     const now = (this.#options.now ?? Date.now)();
-    const failing = this.#failing.get(jti);
+    const overdue = this.#overdue.get(jti);
+    const failing = this.#failing.get(jti) ?? overdue;
     if (!failing) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is left for redelivery and retried');
       this.#failing.set(jti, { at: now, done: err.done });
-      while (this.#failing.size > FAILURES_REMEMBERED) this.#failing.delete(this.#failing.keys().next().value!);
+      const max = this.#options.failuresRemembered ?? FAILURES_REMEMBERED;
+      while (this.#failing.size > max) {
+        // Pushed out, but not forgotten: a later failure of it is past its window, not given a new one.
+        const [oldest, entry] = this.#failing.entries().next().value!;
+        this.#failing.delete(oldest);
+        this.#overdue.set(oldest, entry);
+      }
+      while (this.#overdue.size > max) this.#overdue.delete(this.#overdue.keys().next().value!);
       return;
     }
     failing.done = err.done;
-    if (now - failing.at < (this.#options.retryWindowMs ?? RETRY_WINDOW_MS)) return;
+    if (!overdue && now - failing.at < (this.#options.retryWindowMs ?? RETRY_WINDOW_MS)) return;
     this.#failing.delete(jti);
+    this.#overdue.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: 'the signal could not be applied; it is retried by the receiver' };
     // A retry ends nothing newer than the SET's first failure, whatever its iat says (or when it has none).
     const failedAt = Math.floor(failing.at / 1000);
@@ -615,17 +640,34 @@ export class SignalsReceiver {
   }
 
   /** Applies again every event of a refused SET, in order; one that succeeds leaves the list. */
+  /**
+   * Applies the retry list again, within a budget: at most {@link RETRY_BUDGET_ENTRIES} entries or
+   * {@link RETRY_BUDGET_MS}, whichever comes first. Each entry tried and still failing moves to the
+   * back, so the next poll goes on from the first one not tried. The budget running out is logged once,
+   * until the list again fits in one.
+   */
   async #retryEvents(): Promise<void> {
-    for (const event of [...this.#retryList]) {
+    const now = this.#options.now ?? Date.now;
+    const started = now();
+    const count = this.#retryList.length;
+    for (let tried = 0; tried < count; tried += 1) {
+      if (tried >= RETRY_BUDGET_ENTRIES || now() - started >= RETRY_BUDGET_MS) {
+        if (!this.#budgetLogged) {
+          this.#options.log.warn('ssf: the retry list is longer than one poll\'s budget; the rest is tried at the next poll');
+          this.#budgetLogged = true;
+        }
+        return;
+      }
+      const event = this.#retryList.shift()!;
       try {
-        await this.#apply(event, true);
+        await this.#apply(event, event.iat);
       } catch (err) {
+        this.#retryList.push(event);
         if (err instanceof Redeliver) continue;
         throw err;
       }
-      const at = this.#retryList.indexOf(event);
-      if (at >= 0) this.#retryList.splice(at, 1);
     }
+    this.#budgetLogged = false;
   }
 
   async #handle(jti: string, token: string): Promise<void> {
@@ -655,12 +697,15 @@ export class SignalsReceiver {
       txn: typeof payload.txn === 'string' ? payload.txn : undefined,
     }));
     // A SET delivered again after one of its events failed: the events already applied are not run again.
-    const done = this.#failing.get(jti)?.done ?? new Set<string>();
+    const failing = this.#failing.get(jti) ?? this.#overdue.get(jti);
+    const done = failing?.done ?? new Set<string>();
+    // Delivered again after it failed: it ends nothing newer than that first failure, as a retry does.
+    const failedAt = failing ? Math.floor(failing.at / 1000) : undefined;
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i]!;
       if (done.has(item.type)) continue;
       try {
-        await this.#apply(item);
+        await this.#apply(item, failedAt === undefined ? undefined : Math.min(item.iat ?? failedAt, failedAt));
       } catch (err) {
         if (err instanceof Redeliver) {
           err.pending = items.slice(i).filter((one) => !done.has(one.type));
@@ -677,14 +722,15 @@ export class SignalsReceiver {
    * sessions leave the index. Then the application is told (`onEndSessions`); a callback that throws is
    * logged and the SET is still acknowledged. A failure of the library's own removals raises
    * {@link Redeliver} once the application has been told. A lookup that could open only some rows
-   * still ends those, and then raises {@link Redeliver} for the rest. `retry` (from the retry list)
-   * ends only the sessions and kept rotations from at or before the SET's `iat`.
+   * still ends those, and then raises {@link Redeliver} for the rest. With `cutoff` (epoch seconds: an
+   * event from the retry list, or a SET delivered again after it failed) it ends only the sessions
+   * and kept rotations from at or before it, plus `retryClockSkewMs`.
    */
-  async #apply(item: PendingEvent, retry = false): Promise<void> {
+  async #apply(item: PendingEvent, cutoff?: number): Promise<void> {
     const { jti, type, body, subject } = item;
     // One bound for every comparison: the index lookups, the client's kept rotations and this receiver's own sessions.
-    const notAfter = retry && item.iat !== undefined
-      ? item.iat * 1000 + (this.#options.retryClockSkewMs ?? RETRY_CLOCK_SKEW_MS)
+    const notAfter = cutoff !== undefined
+      ? cutoff * 1000 + (this.#options.retryClockSkewMs ?? RETRY_CLOCK_SKEW_MS)
       : undefined;
     let missed: Redeliver | undefined;
     let sessions: string[];

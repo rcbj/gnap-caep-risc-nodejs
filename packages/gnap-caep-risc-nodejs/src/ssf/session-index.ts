@@ -222,11 +222,13 @@ export class MemorySessionIndex implements SessionIndex {
     const person = session.person ? this.#slot('person', session.person) : undefined;
     const mail = email ? this.#slot('email', email) : undefined;
     const sid = session.idpSession ? this.#slot('sid', session.idpSession) : undefined;
+    // Added again for the same session: the row keeps the time it was first added.
+    const createdAt = store.rows.get(slot)?.createdAt ?? this.#now();
     this.#drop(slot);
     this.#makeRoom();
     const row: Row = {
       envelope,
-      createdAt: this.#now(),
+      createdAt,
       ...(session.expiresAt ? { expiresAt: session.expiresAt.getTime() } : {}),
       ...(person ? { person } : {}),
       ...(mail ? { email: mail } : {}),
