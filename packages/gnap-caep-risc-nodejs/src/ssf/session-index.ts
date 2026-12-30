@@ -3,6 +3,7 @@
 // provider's session id (the ID token `sid`) — and this index turns that into local sessions to end.
 
 import { EndHeap, wholeSecond, openEntryResult, RandomCacheKeyProvider, sealEntry, slotKey, type CacheEnvelope, type CacheKeyProvider } from '../cache.ts';
+import { randomBytes } from 'node:crypto';
 import { GnapError } from '../errors.ts';
 
 /** What one of the application's sessions is known by. */
@@ -70,6 +71,11 @@ interface Row {
   envelope: CacheEnvelope;
   /** When the session was tracked, epoch milliseconds. */
   createdAt: number;
+  /**
+   * The sign-in this row was made for: random, written once when a sign-in creates the row, and kept
+   * when the same session is added again (a re-seal). Read without opening the row.
+   */
+  marker: string;
   expiresAt?: number;
   person?: string;
   email?: string;
@@ -93,12 +99,21 @@ const NAMESPACE = 'ssf-session-index';
  * A lookup that reached a row this process cannot open (a key id it does not hold). `found` are the
  * sessions of the rows that did open, so they can still be ended; the rest are left for another try.
  */
+/** A row a lookup could not open: its slot and its sign-in marker, both from the row's clear metadata. */
+export interface UnreadableRow {
+  slot: string;
+  marker: string;
+}
+
 export class SessionLookupMiss extends GnapError {
   readonly found: string[];
+  /** The rows it could not open, kept as they were. */
+  readonly unreadable: UnreadableRow[];
 
-  constructor(found: string[]) {
+  constructor(found: string[], unreadable: UnreadableRow[] = []) {
     super('cache_key_unavailable', 'a session index row is sealed under a key this process does not hold');
     this.found = found;
+    this.unreadable = unreadable;
   }
 }
 
@@ -229,13 +244,16 @@ export class MemorySessionIndex implements SessionIndex {
     const person = session.person ? this.#slot('person', session.person) : undefined;
     const mail = email ? this.#slot('email', email) : undefined;
     const sid = session.idpSession ? this.#slot('sid', session.idpSession) : undefined;
-    // Added again for the same session: the row keeps the time it was first added.
-    const createdAt = store.rows.get(slot)?.createdAt ?? this.#now();
+    // Added again for the same session: the row keeps the time it was first added, and its sign-in.
+    const before = store.rows.get(slot);
+    const createdAt = before?.createdAt ?? this.#now();
+    const marker = before?.marker ?? randomBytes(12).toString('base64url');
     this.#drop(slot);
     this.#makeRoom();
     const row: Row = {
       envelope,
       createdAt,
+      marker,
       ...(session.expiresAt ? { expiresAt: session.expiresAt.getTime() } : {}),
       ...(person ? { person } : {}),
       ...(mail ? { email: mail } : {}),
@@ -258,7 +276,7 @@ export class MemorySessionIndex implements SessionIndex {
   #find(map: Map<string, Set<string>>, key: string, notAfter?: number): string[] {
     const now = this.#now();
     const out: string[] = [];
-    let unreadable = false;
+    const unreadable: UnreadableRow[] = [];
     for (const slot of [...(map.get(key) ?? [])]) {
       const row = this.#store.rows.get(slot);
       if (!row || (row.expiresAt !== undefined && row.expiresAt <= now)) {
@@ -268,14 +286,17 @@ export class MemorySessionIndex implements SessionIndex {
       if (notAfter !== undefined && wholeSecond(row.createdAt) > notAfter) continue;
       // A provider error throws (cache_key_unavailable) and drops nothing.
       const opened = openEntryResult(this.#key, NAMESPACE, slot, row.envelope);
-      // Only a row that does not authenticate is dropped. An unknown key id keeps the row (another
-      // process may hold that key, during a rotation), and the lookup reports that it could not read it.
-      if (opened.kind === 'invalid') this.#drop(slot);
-      if (opened.kind === 'unknown-kid') unreadable = true;
-      if (opened.kind !== 'ok') continue;
+      // A row it cannot open (an unknown key id, or one that does not authenticate under the key of
+      // that id here) is kept: another process may hold the key. The lookup reports it, with its
+      // slot and sign-in marker, so the event is delivered again; past the redelivery bound the
+      // receiver removes it by that marker (dropUnreadable).
+      if (opened.kind !== 'ok') {
+        unreadable.push({ slot, marker: row.marker });
+        continue;
+      }
       out.push(opened.plain.toString('utf8'));
     }
-    if (unreadable) throw new SessionLookupMiss(out);
+    if (unreadable.length) throw new SessionLookupMiss(out, unreadable);
     return out;
   }
 
@@ -304,18 +325,29 @@ export class MemorySessionIndex implements SessionIndex {
       else if (row.email) owners.push([this.#store.byEmail, row.email]);
     }
     const out = new Set<string>();
-    let miss: SessionLookupMiss | undefined;
+    const unreadable = new Map<string, UnreadableRow>();
     for (const [map, key] of owners) {
       try {
         for (const id of this.#find(map, key, notAfter)) out.add(id);
       } catch (err) {
         if (!(err instanceof SessionLookupMiss)) throw err;
-        miss = err;
         for (const id of err.found) out.add(id);
+        for (const one of err.unreadable) unreadable.set(one.slot, one);
       }
     }
-    if (miss) throw new SessionLookupMiss([...out]);
+    if (unreadable.size) throw new SessionLookupMiss([...out], [...unreadable.values()]);
     return [...out];
+  }
+
+  /**
+   * Removes a row this process cannot open, only while it still carries `marker`: a row made since
+   * by a new sign-in (a new marker, even in the same slot) is kept. Answers whether it removed it.
+   */
+  dropUnreadable(row: UnreadableRow): boolean {
+    const current = this.#store.rows.get(row.slot);
+    if (!current || current.marker !== row.marker) return false;
+    this.#drop(row.slot);
+    return true;
   }
 }
 

@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, MemorySessionIndex, RandomCacheKeyProvider, SESSION_INDEX_EVICTED, SignalsReceiver, StaticCacheKeyProvider, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
+import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, MemorySessionIndex, SessionLookupMiss, RandomCacheKeyProvider, SESSION_INDEX_EVICTED, SignalsReceiver, StaticCacheKeyProvider, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -786,6 +786,97 @@ describe('the receiver ends exactly the sessions an event names, through a share
     await receiver.pollOnce();
     receiver.stop();
     assert.deepEqual(ended, [['L-op1', 'L-op2']], 'the person\'s sub ends that person\'s sessions');
+  });
+
+  /** A receiver's index under k1, and a writer sharing its rows under `writer` (another key, or other bytes for k1). */
+  function unreadablePair(writer: 'k2' | 'foreign') {
+    const k1 = randomBytes(32);
+    const indexKey = randomBytes(32);
+    const own = new MemorySessionIndex({ cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+    const other = writer === 'k2'
+      ? new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', indexKey)
+      : new StaticCacheKeyProvider({ k1: randomBytes(32) }, 'k1', indexKey);
+    return { own, writer: new MemorySessionIndex({ sharedWith: own, cacheKeyProvider: other }) };
+  }
+
+  it('within the bound a row it cannot open is kept: the readable one is ended, the SET is not acknowledged', async () => {
+    const { own, writer } = unreadablePair('foreign');
+    writer.add(session('L-ua2', 'uma', 'IDP-UA2'));
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: own, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids]); },
+    });
+    await receiver.track(session('L-ua1', 'uma', 'IDP-UA1'));
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:uma' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended[0], ['L-ua1'], 'the session it could read is reported');
+    assert.equal(own.size, 1, 'the row under a key it cannot authenticate is kept');
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'and the SET is delivered again');
+  });
+
+  it('past the bound the retry removes the row captured at the first failure while its sign-in marker is unchanged, after a re-seal too', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-ub1', 'ula', 'IDP-UB1'));
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: own, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ula' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    assert.equal(own.size, 1, 'not removed at the first failure');
+    writer.add(session('L-ub1', 'ula', 'IDP-UB1'));
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.ok(jti in stub.errs, 'refused, and retried by the receiver');
+    assert.equal(own.size, 0, 'the captured row, re-sealed under the same sign-in, is removed by the retry');
+  });
+
+  it('past the bound the retry keeps a row a new sign-in made since, in the same slot or a new one', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-uc1', 'una', 'IDP-UC1'));
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: own, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:una' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    writer.remove('L-uc1');
+    writer.add(session('L-uc1', 'una', 'IDP-UC1'));
+    writer.add(session('L-uc2', 'una', 'IDP-UC2'));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(writer.byPerson('urn:uuid:una').sort(), ['L-uc1', 'L-uc2'], 'both kept');
+  });
+
+  it('dropUnreadable removes a row only while it still carries the marker that was read', () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-ud1', 'uda', 'IDP-UD1'));
+    const missOf = (): SessionLookupMiss => {
+      try {
+        own.byPerson('urn:uuid:uda');
+      } catch (err) {
+        return err as SessionLookupMiss;
+      }
+      throw new Error('no miss');
+    };
+    const read = missOf().unreadable[0]!;
+    writer.remove('L-ud1');
+    writer.add(session('L-ud1', 'uda', 'IDP-UD1'));
+    assert.equal(own.dropUnreadable(read), false, 'the row changed since it was read: not removed');
+    assert.equal(own.size, 1);
+    assert.equal(own.dropUnreadable(missOf().unreadable[0]!), true);
+    assert.equal(own.size, 0);
   });
 
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {

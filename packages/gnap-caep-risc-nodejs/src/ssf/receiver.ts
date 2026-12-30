@@ -21,7 +21,7 @@ import { applicationOf, eventStreamValue, POLICIES_CHANGED_EVENT, wantsEvents, t
 import { trimTrailingSlashes } from '../text.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
-import { HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, type SessionIndex, type TrackedSession } from './session-index.ts';
+import { HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, type SessionIndex, type TrackedSession, type UnreadableRow } from './session-index.ts';
 import { wholeSecond, type CacheKeyProvider } from '../cache.ts';
 
 const POLL_METHOD = 'urn:ietf:rfc:8936';
@@ -57,6 +57,18 @@ interface PendingEvent {
   subject: SubjectRef;
   iat?: number | undefined;
   txn?: string | undefined;
+  /**
+   * On the retry list only: the index rows this event's lookup could not open when its SET first
+   * failed. The retry removes those, and only while each still carries the same sign-in marker.
+   */
+  captured?: UnreadableRow[];
+}
+
+/** A SET waiting for redelivery: when it first failed, the event types applied, and the rows each event could not open then. */
+interface Failing {
+  at: number;
+  done: Set<string>;
+  captured: Map<string, UnreadableRow[]>;
 }
 
 /**
@@ -68,6 +80,8 @@ class Redeliver extends Error {
   pending: PendingEvent[] = [];
   /** The event types of the SET that were applied before this one failed. */
   done = new Set<string>();
+  /** The index rows the failing event's lookup could not open. */
+  captured: UnreadableRow[] = [];
 }
 
 /**
@@ -222,9 +236,9 @@ export class SignalsReceiver {
   /** SET `jti`s already handled, oldest first, so a redelivery is acknowledged and not applied again. */
   readonly #applied = new Set<string>();
   /** SETs left for redelivery: when each first failed, and the event types of it already applied. Oldest first. */
-  readonly #failing = new Map<string, { at: number; done: Set<string> }>();
+  readonly #failing = new Map<string, Failing>();
   /** SETs pushed out of {@link #failing} by its bound: past their window, whenever they come again. Oldest first. */
-  readonly #overdue = new Map<string, { at: number; done: Set<string> }>();
+  readonly #overdue = new Map<string, Failing>();
   /** Whether the retry budget's log line has been written since the list last fitted in one budget. */
   #budgetLogged = false;
   /** Events of refused SETs, applied again at the start of every poll until they succeed. Oldest first. */
@@ -610,13 +624,14 @@ export class SignalsReceiver {
     // A SET issued longer ago than the window is past it whether or not this receiver saw it fail before.
     const iat = err.pending.find((one) => one.iat !== undefined)?.iat;
     const stale = iat !== undefined && now - iat * 1000 > window;
-    const failing = this.#failing.get(jti) ?? overdue ?? (stale ? { at: now, done: err.done } : undefined);
+    const first = (): Failing => ({ at: now, done: err.done, captured: new Map([[err.pending[0]?.type ?? '', err.captured]]) });
+    const failing = this.#failing.get(jti) ?? overdue ?? (stale ? first() : undefined);
     if (stale && !this.#failing.has(jti) && !overdue) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is refused and retried by the receiver');
     }
     if (!failing) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is left for redelivery and retried');
-      this.#failing.set(jti, { at: now, done: err.done });
+      this.#failing.set(jti, first());
       const max = this.#options.failureTrackSize ?? FAILURE_TRACK_SIZE;
       while (this.#failing.size > max) {
         // Pushed out, but not forgotten: a later failure of it is past its window, not given a new one.
@@ -628,13 +643,18 @@ export class SignalsReceiver {
       return;
     }
     failing.done = err.done;
+    // What a later event of the SET could not open is captured at its own first failure.
+    const type = err.pending[0]?.type;
+    if (type !== undefined && !failing.captured.has(type)) failing.captured.set(type, err.captured);
     if (!overdue && !stale && now - failing.at < window) return;
     this.#failing.delete(jti);
     this.#overdue.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: 'the signal could not be applied; it is retried by the receiver' };
     // A retry ends nothing newer than the SET's first failure, whatever its iat says (or when it has none).
     const failedAt = Math.floor(failing.at / 1000);
-    for (const event of err.pending) this.#remember({ ...event, iat: Math.min(event.iat ?? failedAt, failedAt) });
+    for (const event of err.pending) {
+      this.#remember({ ...event, iat: Math.min(event.iat ?? failedAt, failedAt), captured: failing.captured.get(event.type) ?? [] });
+    }
   }
 
   #remember(event: PendingEvent): void {
@@ -744,10 +764,22 @@ export class SignalsReceiver {
     try {
       sessions = await this.#store(`looking up the sessions of ${type}`, () => this.#sessionsFor(type, subject, notAfter));
     } catch (err) {
-      const found = err instanceof Redeliver && err.cause instanceof SessionLookupMiss ? err.cause.found : undefined;
-      if (!found) throw err;
-      missed = err as Redeliver;
-      sessions = found;
+      const miss = err instanceof Redeliver && err.cause instanceof SessionLookupMiss ? err.cause : undefined;
+      if (!miss) throw err;
+      sessions = miss.found;
+      const drop = (this.#index as { dropUnreadable?: (row: UnreadableRow) => boolean }).dropUnreadable?.bind(this.#index);
+      if (item.captured !== undefined && drop) {
+        // Past the redelivery bound: the rows captured at the first failure go, each only while it
+        // still carries the sign-in marker it had then. Any other row it cannot open (a sign-in since,
+        // or a row it did not capture) is kept, and does not hold the event back.
+        const captured = new Set(item.captured.map((one) => `${one.slot}\u0000${one.marker}`));
+        for (const one of miss.unreadable) {
+          if (captured.has(`${one.slot}\u0000${one.marker}`)) drop(one);
+        }
+      } else {
+        missed = err as Redeliver;
+        missed.captured = miss.unreadable;
+      }
     }
     if (notAfter !== undefined) sessions = sessions.filter((id) => wholeSecond(this.#trackedAt.get(id) ?? -Infinity) <= notAfter);
     const ending = this.#options.endOn.includes(type);
@@ -847,14 +879,16 @@ export class SignalsReceiver {
     const viaIndex = await index.byOwnersOfIdpSession?.(idpSession, notAfter);
     if (viaIndex !== undefined) return viaIndex;
     const out = new Set<string>();
+    const unreadable = new Map<string, UnreadableRow>();
     let miss: SessionLookupMiss | undefined;
     const collect = async (lookup: () => string[] | Promise<string[]>): Promise<void> => {
       try {
         for (const id of await lookup()) out.add(id);
       } catch (err) {
         if (!(err instanceof SessionLookupMiss)) throw err;
-        miss = err;
         for (const id of err.found) out.add(id);
+        for (const one of err.unreadable) unreadable.set(one.slot, one);
+        miss = err;
       }
     };
     await collect(() => index.byIdpSession(idpSession, notAfter));
@@ -862,7 +896,7 @@ export class SignalsReceiver {
       if (owner.person) await collect(() => index.byPerson(owner.person!, notAfter));
       else if (owner.email) await collect(() => index.byEmail(owner.email!, notAfter));
     }
-    if (miss) throw new SessionLookupMiss([...out]);
+    if (miss) throw new SessionLookupMiss([...out], [...unreadable.values()]);
     return [...out];
   }
 
