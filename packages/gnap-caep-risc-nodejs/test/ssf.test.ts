@@ -859,6 +859,77 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.deepEqual(writer.byPerson('urn:uuid:una').sort(), ['L-uc1', 'L-uc2'], 'both kept');
   });
 
+  /** `index` with its person lookups counted, and failing while `broken.on`; dropUnreadable passed through. */
+  function countedIndex(index: MemorySessionIndex, broken = { on: false }) {
+    const calls = { byPerson: 0 };
+    return {
+      calls, broken,
+      index: {
+        add: (one: Parameters<MemorySessionIndex['add']>[0]) => index.add(one), remove: (id: string) => index.remove(id),
+        byPerson: (p: string, n?: number) => {
+          calls.byPerson += 1;
+          if (broken.on) throw new Error('store down');
+          return index.byPerson(p, n);
+        },
+        byEmail: (e: string, n?: number) => index.byEmail(e, n), byIdpSession: (i: string, n?: number) => index.byIdpSession(i, n),
+        dropUnreadable: (row: Parameters<MemorySessionIndex['dropUnreadable']>[0]) => index.dropUnreadable(row),
+      },
+    };
+  }
+
+  it('past the bound, with the person listed at the first failure, a row it cannot open that was not captured is kept and the retry settles', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-ue1', 'ute', 'IDP-UE1'));
+    const counted = countedIndex(own);
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counted.index, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ute' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    writer.add(session('L-ue2', 'ute', 'IDP-UE2'));
+    await receiver.pollOnce();
+    const settled = counted.calls.byPerson;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(writer.byPerson('urn:uuid:ute'), ['L-ue2'], 'the captured row is removed, the newer one kept');
+    assert.equal(counted.calls.byPerson, settled, 'and the retry settled: no lookup after it');
+  });
+
+  it('past the bound, with the person not listed at the first failure, the retry waits for a listing, captures it, then removes by marker', async () => {
+    const { own, writer } = unreadablePair('k2');
+    writer.add(session('L-uf1', 'uvo', 'IDP-UF1'));
+    const counted = countedIndex(own, { on: true });
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counted.index, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+    });
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:uvo' });
+    clock = Date.now() + 1000;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(jti in stub.errs, 'refused, and kept for the retry');
+    const before = counted.calls.byPerson;
+    await receiver.pollOnce();
+    assert.equal(counted.calls.byPerson, before + 1, 'still pending while the person cannot be listed');
+    counted.broken.on = false;
+    await receiver.pollOnce();
+    assert.equal(own.size, 1, 'the first listing is the capture; nothing is removed by it');
+    writer.add(session('L-uf2', 'uvo', 'IDP-UF2'));
+    await receiver.pollOnce();
+    const settled = counted.calls.byPerson;
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(writer.byPerson('urn:uuid:uvo'), ['L-uf2'], 'the captured row is removed by marker, the one made after the listing kept');
+    assert.equal(counted.calls.byPerson, settled, 'and the retry settled');
+  });
+
   it('dropUnreadable removes a row only while it still carries the marker that was read', () => {
     const { own, writer } = unreadablePair('k2');
     writer.add(session('L-ud1', 'uda', 'IDP-UD1'));

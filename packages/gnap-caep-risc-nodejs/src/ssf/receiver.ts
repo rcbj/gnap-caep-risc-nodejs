@@ -58,10 +58,12 @@ interface PendingEvent {
   iat?: number | undefined;
   txn?: string | undefined;
   /**
-   * On the retry list only: the index rows this event's lookup could not open when its SET first
-   * failed. The retry removes those, and only while each still carries the same sign-in marker.
+   * On the retry list only: the index rows this event's lookup could not open when it was first
+   * listed (an empty list when it opened them all). The retry removes those, and only while each still
+   * carries the same sign-in marker. `missing` when no lookup has listed the person yet: the first one
+   * that does becomes the capture.
    */
-  captured?: UnreadableRow[];
+  captured?: UnreadableRow[] | 'missing';
 }
 
 /** A SET waiting for redelivery: when it first failed, the event types applied, and the rows each event could not open then. */
@@ -80,8 +82,8 @@ class Redeliver extends Error {
   pending: PendingEvent[] = [];
   /** The event types of the SET that were applied before this one failed. */
   done = new Set<string>();
-  /** The index rows the failing event's lookup could not open. */
-  captured: UnreadableRow[] = [];
+  /** The index rows the failing event's lookup could not open; `undefined` when the lookup listed nothing. */
+  captured: UnreadableRow[] | undefined;
 }
 
 /**
@@ -624,7 +626,10 @@ export class SignalsReceiver {
     // A SET issued longer ago than the window is past it whether or not this receiver saw it fail before.
     const iat = err.pending.find((one) => one.iat !== undefined)?.iat;
     const stale = iat !== undefined && now - iat * 1000 > window;
-    const first = (): Failing => ({ at: now, done: err.done, captured: new Map([[err.pending[0]?.type ?? '', err.captured]]) });
+    const first = (): Failing => ({
+      at: now, done: err.done,
+      captured: new Map(err.captured === undefined ? [] : [[err.pending[0]?.type ?? '', err.captured]]),
+    });
     const failing = this.#failing.get(jti) ?? overdue ?? (stale ? first() : undefined);
     if (stale && !this.#failing.has(jti) && !overdue) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is refused and retried by the receiver');
@@ -645,7 +650,8 @@ export class SignalsReceiver {
     failing.done = err.done;
     // What a later event of the SET could not open is captured at its own first failure.
     const type = err.pending[0]?.type;
-    if (type !== undefined && !failing.captured.has(type)) failing.captured.set(type, err.captured);
+    // The first delivery that manages to list the person makes the capture.
+    if (type !== undefined && !failing.captured.has(type) && err.captured !== undefined) failing.captured.set(type, err.captured);
     if (!overdue && !stale && now - failing.at < window) return;
     this.#failing.delete(jti);
     this.#overdue.delete(jti);
@@ -653,7 +659,7 @@ export class SignalsReceiver {
     // A retry ends nothing newer than the SET's first failure, whatever its iat says (or when it has none).
     const failedAt = Math.floor(failing.at / 1000);
     for (const event of err.pending) {
-      this.#remember({ ...event, iat: Math.min(event.iat ?? failedAt, failedAt), captured: failing.captured.get(event.type) ?? [] });
+      this.#remember({ ...event, iat: Math.min(event.iat ?? failedAt, failedAt), captured: failing.captured.get(event.type) ?? 'missing' });
     }
   }
 
@@ -754,6 +760,17 @@ export class SignalsReceiver {
    * and kept rotations from at or before it, plus `retryClockSkewMs`.
    */
   async #apply(item: PendingEvent, cutoff?: number): Promise<void> {
+    const state: { listed?: UnreadableRow[] } = {};
+    try {
+      await this.#applyListed(item, cutoff, state);
+    } catch (err) {
+      // A failure after the lookup listed the person carries what it could not open (or nothing).
+      if (err instanceof Redeliver && err.captured === undefined) err.captured = state.listed;
+      throw err;
+    }
+  }
+
+  async #applyListed(item: PendingEvent, cutoff: number | undefined, state: { listed?: UnreadableRow[] }): Promise<void> {
     const { jti, type, body, subject } = item;
     // One bound for every comparison: the index lookups, the client's kept rotations and this receiver's own sessions.
     const notAfter = cutoff !== undefined
@@ -763,12 +780,22 @@ export class SignalsReceiver {
     let sessions: string[];
     try {
       sessions = await this.#store(`looking up the sessions of ${type}`, () => this.#sessionsFor(type, subject, notAfter));
+      state.listed = [];
+      // A retry whose capture was missing: this first listing is it, and it held every row.
+      if (item.captured === 'missing') item.captured = [];
     } catch (err) {
       const miss = err instanceof Redeliver && err.cause instanceof SessionLookupMiss ? err.cause : undefined;
       if (!miss) throw err;
       sessions = miss.found;
+      state.listed = miss.unreadable;
       const drop = (this.#index as { dropUnreadable?: (row: UnreadableRow) => boolean }).dropUnreadable?.bind(this.#index);
-      if (item.captured !== undefined && drop) {
+      if (item.captured === 'missing') {
+        // A retry whose capture was missing: this first listing becomes the capture, and the rows it
+        // could not open are removed by marker at a later retry, not now.
+        item.captured = miss.unreadable;
+        missed = err as Redeliver;
+        missed.captured = miss.unreadable;
+      } else if (item.captured !== undefined && drop) {
         // Past the redelivery bound: the rows captured at the first failure go, each only while it
         // still carries the sign-in marker it had then. Any other row it cannot open (a sign-in since,
         // or a row it did not capture) is kept, and does not hold the event back.
