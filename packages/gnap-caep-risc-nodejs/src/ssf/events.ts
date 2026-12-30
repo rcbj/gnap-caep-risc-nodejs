@@ -59,6 +59,17 @@ export const DEFAULT_ENDING_EVENTS: readonly string[] = [
   EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
 ];
 
+/**
+ * The events that also end sessions when the application opts in: a credential or an identifier
+ * changed, or the claims the token carried changed. Not in the default, so a session continues
+ * through them unless `endOn` names them; `endOn: [...DEFAULT_ENDING_EVENTS, ...CREDENTIAL_ENDING_EVENTS]`
+ * is the wider set. identifier-changed is not in DEFAULT_EVENTS_REQUESTED: add it to `eventsRequested`
+ * as well to receive it.
+ */
+export const CREDENTIAL_ENDING_EVENTS: readonly string[] = [
+  EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged,
+];
+
 /** Who and what an event's subject names, in the terms the session index is searched by. */
 export interface SubjectRef {
   /** The person: an `iss_sub`'s `sub`, when its `iss` is the transmitter's issuer. */
@@ -83,7 +94,8 @@ function simple(id: Record<string, unknown> | undefined, issuer: string): { sub?
 
 /**
  * Reads an event's subject: SSF 1.0's `sub_id` claim, or (deprecated) a `subject` member of the event
- * itself. A complex subject's `user` names the person and its `session` the provider session.
+ * itself. A complex subject's `user` names the person and its `session` the provider session. A
+ * subject that is only `opaque` is the person's `sub`, and is never read as a provider session.
  */
 export function subjectOf(subId: unknown, issuer: string): SubjectRef {
   if (!subId || typeof subId !== 'object') return {};
@@ -100,7 +112,9 @@ export function subjectOf(subId: unknown, issuer: string): SubjectRef {
     return out;
   }
   const one = simple(id, issuer);
-  if (one.sub) out.person = one.sub;
+  // An opaque subject on its own is the person's identifier, never a provider session (RFC 9493 gives it no other meaning).
+  const person = one.sub ?? one.opaque;
+  if (person) out.person = person;
   if (one.email) out.email = one.email;
   return out;
 }

@@ -1,6 +1,6 @@
 # gnap-caep-risc-nodejs
 
-A server-side [GNAP](https://www.rfc-editor.org/rfc/rfc9635) client for a traditional Node.js web application, and a CAEP and RISC Shared Signals receiver. TypeScript, usable from JavaScript. No runtime dependency. The embedded PEP, [iya-pep](https://github.com/rcbj/iya-pep-nodejs), is an optional peer dependency pinned to one commit (`npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2` enables it), loaded only when a `pep` section is present; a `pep` section without it is refused.
+A server-side [GNAP](https://www.rfc-editor.org/rfc/rfc9635) client for a traditional Node.js web application, and a CAEP and RISC Shared Signals receiver. TypeScript, usable from JavaScript. One runtime dependency, [`jose`](https://github.com/panva/jose) (^6.3.1), for the classic JWS algorithms; the post-quantum and other algorithms it does not support stay on the library's own node:crypto code ([Signature algorithms](../../docs/algorithms.md#signature-algorithms)). The embedded PEP, [iya-pep](https://github.com/rcbj/iya-pep-nodejs), is an optional peer dependency pinned to one commit (`npm install github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2` enables it), loaded only when a `pep` section is present; a `pep` section without it is refused.
 
 The overlapping configuration names match [gnap-caep-js](https://github.com/rcbj/gnap-caep-js). That library runs in a browser and sends a `class_id`. This one holds the private key, registers it, and proves it with mutual TLS, an HTTP message signature, or a detached JWS.
 
@@ -12,7 +12,7 @@ const started = await gnap.requestGrant();
 const done = await gnap.finishRedirect(query, { allowedIds });
 ```
 
-The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling CAEP and RISC events](docs/signals.md). The license is the [MIT License](LICENSE).
+The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling CAEP and RISC events](docs/signals.md). What the library keeps between calls, and how it seals it, is [the token cache](docs/token-cache.md). The license is the [MIT License](LICENSE).
 
 ## Configuration
 
@@ -58,7 +58,7 @@ The walkthrough is [the server-side guide](docs/guide.md). Events are [Handling 
 
 `finishRedirect(query, { allowedIds })` completes a redirect. The result names the `pendingId` it consumed, so a caller can drop only that id from its cookie and leave another tab's sign-in pending. `allowedIds` is required. An id that is not in it does not consume the pending. The hash is single use and compared in constant time. A front-channel token (`access_token`, `id_token`, `token`, `value`, `continue`, `refresh_token`) is refused. Duplicate query parameters are refused.
 
-`finishPush(body)` completes `{ hash, interact_ref }` posted by the authorization server. The hash is the authenticator; there is no `allowedIds`.
+`finishPush(body)` completes `{ hash, interact_ref }` posted by the authorization server. The hash is the authenticator; there is no `allowedIds`. With the `pushFinishToken` cache option, `finishPush(body, { url })` checks only the pending grant the finish URI's token names, and refuses a finish without one (see [the token cache](docs/token-cache.md)).
 
 `authorizationHeaders(grant, { method, url, body })` returns `Authorization: GNAP` and the proof headers. Pass the exact body that will be sent. `call` sends that request. `rotate` posts to the manage URI; concurrent calls for one grant share one request, and a later call with the grant already rotated returns the new grant without spending the old management token again. `revoke` deletes the continuation URI. `ensureFresh` rotates when `expiresAt` is within 60 seconds or already past.
 
@@ -76,7 +76,7 @@ An `id_token` assertion is verified against the issuer's JWKS: `iss` equals `idT
 
 ## Shared Signals
 
-With `signals` left on, `SignalsReceiver` polls one stream. `signals: false` does not start it and does not contact a transmitter. `SignalsReceiver` stays exported for a caller that builds one itself. `headers` receives `{ method, url, body }` so the proof covers the body. `track` / `untrack` maintain the session index. `on(type, handler)` and `on('*')` see each verified event. `endOn` defaults to session-revoked, account-disabled, account-purged, credential-compromise, and sessions-revoked. `verify(state)` asks for a verification event.
+With `signals` left on, `SignalsReceiver` polls one stream. `signals: false` does not start it and does not contact a transmitter. `SignalsReceiver` stays exported for a caller that builds one itself. `headers` receives `{ method, url, body }` so the proof covers the body. `track` / `untrack` maintain the session index. `on(type, handler)` and `on('*')` see each verified event. `endOn` defaults to session-revoked, account-disabled, account-purged, credential-compromise, and sessions-revoked; `[...DEFAULT_ENDING_EVENTS, ...CREDENTIAL_ENDING_EVENTS]` also ends sessions on credential-change, token-claims-change and identifier-changed. `client` (a `GnapClient`) drops its kept rotations for the person an ending event names. `cacheKeyProvider` hands an application's `sessionIndex` HMAC slots instead of subjects, emails and provider session ids ([the token cache](docs/token-cache.md)). `verify(state)` asks for a verification event.
 
 `EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`, `DEFAULT_EVENTS_REQUESTED`, and `DEFAULT_ENDING_EVENTS` are the event URIs. `MemorySessionIndex` is the default index. `trackedFromPerson` builds a row from a GNAP subject.
 

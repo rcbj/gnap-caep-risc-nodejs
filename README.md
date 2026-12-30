@@ -1,6 +1,6 @@
 # gnap-caep-risc-nodejs
 
-A **server-side GNAP client** for traditional Node.js web applications, written in TypeScript and usable from JavaScript, and a traditional web demo built on it. The key is registered and proved by mutual TLS, an HTTP message signature, or a detached JWS. Tokens are key-bound. The library also receives CAEP and RISC events on one Shared Signals poll stream. It has no runtime dependency. The embedded PEP, [iya-pep](https://github.com/rcbj/iya-pep-nodejs), is an optional peer dependency pinned to one commit: install it to enable a `pep` section ([docs/remote-pep.md](docs/remote-pep.md#build)). It is loaded only when a configuration has a `pep` section, and a `pep` section without it is refused.
+A **server-side GNAP client** for traditional Node.js web applications, written in TypeScript and usable from JavaScript, and a traditional web demo built on it. The key is registered and proved by mutual TLS, an HTTP message signature, or a detached JWS. Tokens are key-bound. The library also receives CAEP and RISC events on one Shared Signals poll stream. Its one runtime dependency is [`jose`](https://github.com/panva/jose) (^6.3.1), which signs and verifies the classic JWS algorithms; the post-quantum and other algorithms `jose` does not support stay on the library's own node:crypto code behind the same interface ([Signature algorithms](docs/algorithms.md#signature-algorithms)). The embedded PEP, [iya-pep](https://github.com/rcbj/iya-pep-nodejs), is an optional peer dependency pinned to one commit: install it to enable a `pep` section ([docs/remote-pep.md](docs/remote-pep.md#build)). It is loaded only when a configuration has a `pep` section, and a `pep` section without it is refused.
 
 The configuration uses the same names as [`gnap-caep-js`](https://github.com/rcbj/gnap-caep-js) where they overlap. That project is a browser application and identifies itself with a `class_id`. This one is a server, and the key is the credential.
 
@@ -53,7 +53,7 @@ The running demo needs neither.
 
 - **`tlsCa`** (demo: `generated/idp-ca.pem`) is the iya-sts listener CA trust chain, public material. The install script writes it on every run and the demo image carries it. The library and, unless `pep.tlsCa` names another, the embedded PEP verify iya-sts with it. The host name is always checked.
 - **What iya-sts verifies:** the client instance key's proof against `gnapKey` (and, under PKI, the certificate's chain and its binding to the application); the PEP's assertion and proofs against the key `issue-pep-credential` registered.
-- **What the library verifies:** the ID token against `idTokenIssuer`'s JWKS, and each Security Event Token against the transmitter's JWKS, with node:crypto: every algorithm in [Signature algorithms](docs/algorithms.md#signature-algorithms).
+- **What the library verifies:** the ID token against `idTokenIssuer`'s JWKS, and each Security Event Token against the transmitter's JWKS, with `jose` for the classic algorithms and the library's own node:crypto code for the rest: every algorithm in [Signature algorithms](docs/algorithms.md#signature-algorithms).
 
 ### Development and product iya-sts
 

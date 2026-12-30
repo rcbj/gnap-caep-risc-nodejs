@@ -67,10 +67,17 @@ export interface Stub {
   ssfAuthorization: string[];
   /** The redirect query that finishes the interaction `redirectUrl` started, as `sub`. */
   finishFor(redirectUrl: string, sub: string): string;
+  /** The interaction nonce the client sent for the interaction `redirectUrl` started. */
+  nonceFor(redirectUrl: string): string | undefined;
+  /** The finish URI the client sent for this interaction. */
+  finishUriFor(redirectUrl: string): string | undefined;
   /** Queues a SET about `sub`. */
   signal(sub: string, type?: string): string;
   /** Whether every queued SET has been acknowledged. */
   drained(): boolean;
+  /** Every SET jti a poll acknowledged, and every one it refused with setErrs. */
+  acked: string[];
+  refused: string[];
   close(): Promise<void>;
 }
 
@@ -78,10 +85,13 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
   let base = '';
   const counts = { grant: 0, clientOnly: 0, continue: 0, rotate: 0, jwks: 0, add: 0, remove: 0, poll: 0, created: 0, config: 0 };
   const nonces = new Map<string, string>();
+  const finishUris = new Map<string, string>();
   const subjects = new Set<string>();
   const directGrants: string[] = [];
   const ssfAuthorization: string[] = [];
   const queue = new Map<string, string>();
+  const acked: string[] = [];
+  const refused: string[] = [];
   const streams: Record<string, unknown>[] = [];
   let addFailures = options.addFailures ?? 0;
 
@@ -135,6 +145,7 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
           }
           const n = String(++counts.grant);
           nonces.set(n, String(body.interact.finish.nonce));
+          finishUris.set(n, String(body.interact.finish.uri));
           return out(200, {
             interact: { redirect: `${base}/interact/${n}`, finish: 'server-nonce' },
             continue: { uri: `${base}/continue/${n}`, wait: 0, access_token: { value: `cont-${n}` } },
@@ -218,8 +229,14 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
         if (path === '/ssf/verify') return out(204);
         if (path.startsWith('/ssf/poll/')) {
           const n = ++counts.poll;
-          for (const jti of body.ack ?? []) queue.delete(jti);
-          for (const jti of Object.keys(body.setErrs ?? {})) queue.delete(jti);
+          for (const jti of body.ack ?? []) {
+            acked.push(jti);
+            queue.delete(jti);
+          }
+          for (const jti of Object.keys(body.setErrs ?? {})) {
+            refused.push(jti);
+            queue.delete(jti);
+          }
           const wait = options.pollMs?.(n) ?? 0;
           if (wait) await sleep(wait);
           return out(200, { sets: Object.fromEntries(queue), moreAvailable: false });
@@ -246,6 +263,12 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
       const hash = createHash('sha256').update(`${nonces.get(n)}\nserver-nonce\n${ref}\n${base}/gnap`).digest('base64url');
       return new URLSearchParams({ hash, interact_ref: ref }).toString();
     },
+    nonceFor(redirectUrl: string): string | undefined {
+      return nonces.get(new URL(redirectUrl).pathname.split('/').pop()!);
+    },
+    finishUriFor(redirectUrl: string): string | undefined {
+      return finishUris.get(new URL(redirectUrl).pathname.split('/').pop()!);
+    },
     signal(sub: string, type = EVENT.sessionRevoked): string {
       const jti = randomUUID();
       queue.set(jti, compact({
@@ -255,6 +278,8 @@ export async function startStub(options: StubOptions = {}): Promise<Stub> {
       return jti;
     },
     drained: () => queue.size === 0,
+    acked,
+    refused,
     close: () => new Promise<void>((resolve) => {
       server.closeAllConnections();
       server.close(() => resolve());

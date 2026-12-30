@@ -1,6 +1,6 @@
 {
   "name": "gnap-caep-risc-nodejs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Server-side GNAP (RFC 9635) client for traditional Node.js web applications: a registered key proved by mutual TLS, HTTP message signatures or detached JWS, key-bound tokens, redirect and push interaction finish, and a CAEP and RISC Shared Signals receiver.",
   "homepage": "https://rcbj.github.io/gnap-caep-risc-nodejs/",
   "repository": {
@@ -51,6 +51,9 @@
   "engines": {
     "node": ">=24.22.1"
   },
+  "dependencies": {
+    "jose": "^6.3.1"
+  },
   "peerDependencies": {
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2"
   },
@@ -60,9 +63,9 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "author": "Iya CyberSecurity Solutions, LLC",
   "publishConfig": {

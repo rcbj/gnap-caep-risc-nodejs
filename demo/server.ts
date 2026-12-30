@@ -274,6 +274,8 @@ function startReceiver(): void {
     tls: gnap.tls(),
     headers: async (request) => gnap.authorizationHeaders(await streamGrant(gnap), request),
     description: `gnap-caep-risc-nodejs demo (${gnap.config.application})`,
+    // An ending event also drops the client's cached token rotations for that person.
+    client: gnap,
     ...(SSF.pollIntervalMs ? { pollIntervalMs: SSF.pollIntervalMs } : {}),
     // The transmitter refused the stream grant's token (revoked, expired, or the grant finalized).
     // Drop it; the next call's headers() requests a new client-only grant.

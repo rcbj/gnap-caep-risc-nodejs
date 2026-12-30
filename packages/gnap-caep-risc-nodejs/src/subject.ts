@@ -17,6 +17,8 @@ export interface Person {
    */
   uid?: string;
   email?: string;
+  /** True only when the claims carry `email_verified: true`. An email is matched only when verified. */
+  emailVerified?: boolean;
   name?: string;
   preferredUsername?: string;
   /** The provider session, from `sid` or `session_id`. */
@@ -73,7 +75,7 @@ export async function personFrom(subject: unknown, check: SubjectCheck): Promise
   let iss = typeof issSub?.iss === 'string' ? issSub.iss : undefined;
   let verified = false;
   if (idToken && typeof idToken.value === 'string') {
-    const { payload } = verifyCompactJws(idToken.value, await check.keys());
+    const { payload } = await verifyCompactJws(idToken.value, await check.keys());
     if (payload.iss !== check.idTokenIssuer) {
       throw new GnapError('validation', `the id_token was issued by ${String(payload.iss)}, not ${check.idTokenIssuer}`);
     }
@@ -117,6 +119,7 @@ export async function personFrom(subject: unknown, check: SubjectCheck): Promise
     ...(iss ? { iss } : {}),
     ...(uid ? { uid } : {}),
     ...(email ? { email } : {}),
+    ...(email && claims.email_verified === true ? { emailVerified: true } : {}),
     ...(name ? { name } : {}),
     ...(preferredUsername ? { preferredUsername } : {}),
     ...(sid ? { sid } : {}),
