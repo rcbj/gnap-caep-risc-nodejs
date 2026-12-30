@@ -142,6 +142,22 @@ describe('token cache: the sealed memory store', () => {
     assert.equal(cache.get('session-raw-id')?.value.token, 'tok-SECRET');
   });
 
+  it('binds an entry\'s grantedAt and tags into its seal: a store writer who changes either leaves an entry that does not open', () => {
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, backing });
+    cache.set('granted', 'G', undefined, ['person-tag'], 1_000_000);
+    cache.set('tagged', 'T', undefined, ['person-tag', 'other-tag'], 1_000_000);
+    cache.set('untouched', 'U', undefined, ['person-tag'], 1_000_000);
+    const slots = [...backing.keys()];
+    assert.equal(slots.length, 3);
+    const [granted, tagged] = slots as [string, string, string];
+    backing.set(granted, { ...backing.get(granted)!, grantedAt: 9_000_000 });
+    backing.set(tagged, { ...backing.get(tagged)!, tags: ['other-tag'] });
+    assert.equal(cache.get('granted'), undefined, 'a changed grantedAt: does not open');
+    assert.equal(cache.get('tagged'), undefined, 'changed tags: does not open');
+    assert.equal(cache.get('untouched')?.value, 'U');
+  });
+
   it('checks the idle timeout and the absolute lifetime at read, and 0 turns either off', () => {
     let now = 1_000_000;
     const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 100_000, absoluteLifetime: 1_000_000, now: () => now });

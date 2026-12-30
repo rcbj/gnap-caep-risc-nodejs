@@ -18,12 +18,17 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes }
 import { GnapError } from './errors.ts';
 
 const AAD_LABEL = 'iya-token-cache/v1';
+/** The label of an entry sealed with metadata bound into it (envelope `v: 2`). */
+const AAD_LABEL_BOUND = 'iya-token-cache/v2';
 const REDACTED = '[redacted]';
 const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 
-/** A sealed entry. Every member is base64url, except the version. */
+/**
+ * A sealed entry. Every member is base64url, except the version: `1` binds the namespace, slot and
+ * key id; `2` binds the metadata the writer named as well.
+ */
 export interface CacheEnvelope {
-  v: 1;
+  v: 1 | 2;
   kid: string;
   nonce: string;
   ct: string;
@@ -168,19 +173,27 @@ function lengthPrefixed(parts: string[]): Buffer {
   return Buffer.concat(chunks);
 }
 
-/** The additional authenticated data of an entry: the label, the namespace, the hashed slot, the key id. */
-export function cacheAad(namespace: string, slot: string, kid: string): Buffer {
-  return lengthPrefixed([AAD_LABEL, namespace, slot, kid]);
+/**
+ * The additional authenticated data of an entry: the label, the namespace, the hashed slot, the key
+ * id, and with `meta` (envelope `v: 2`) each of its strings, all length-prefixed.
+ */
+export function cacheAad(namespace: string, slot: string, kid: string, meta?: readonly string[]): Buffer {
+  return meta
+    ? lengthPrefixed([AAD_LABEL_BOUND, namespace, slot, kid, String(meta.length), ...meta])
+    : lengthPrefixed([AAD_LABEL, namespace, slot, kid]);
 }
 
-/** Seals `plaintext` for one slot of one namespace. */
-export function sealEntry(provider: CacheKeyProvider, namespace: string, slot: string, plaintext: Uint8Array): CacheEnvelope {
+/**
+ * Seals `plaintext` for one slot of one namespace. `meta` is clear metadata kept beside the entry
+ * that it is bound to: changed, the entry no longer opens.
+ */
+export function sealEntry(provider: CacheKeyProvider, namespace: string, slot: string, plaintext: Uint8Array, meta?: readonly string[]): CacheEnvelope {
   const { kid, key } = fromProvider(() => provider.current());
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, nonce);
-  cipher.setAAD(cacheAad(namespace, slot, kid));
+  cipher.setAAD(cacheAad(namespace, slot, kid, meta));
   const ct = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
-  return { v: 1, kid, nonce: nonce.toString('base64url'), ct: ct.toString('base64url') };
+  return { v: meta ? 2 : 1, kid, nonce: nonce.toString('base64url'), ct: ct.toString('base64url') };
 }
 
 /**
@@ -205,11 +218,14 @@ export function strictBase64url(text: string): Buffer | undefined {
   return bytes.toString('base64url') === text ? bytes : undefined;
 }
 
-/** Opens an entry and says why when it does not open. */
-export function openEntryResult(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown): OpenResult {
+/**
+ * Opens an entry and says why when it does not open. With `meta` only an entry sealed with that same
+ * metadata opens (`v: 2`); without it, only one sealed without (`v: 1`).
+ */
+export function openEntryResult(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown, meta?: readonly string[]): OpenResult {
   if (!envelope || typeof envelope !== 'object') return { kind: 'invalid' };
   const env = envelope as Partial<CacheEnvelope>;
-  if (env.v !== 1 || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return { kind: 'invalid' };
+  if (env.v !== (meta ? 2 : 1) || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return { kind: 'invalid' };
   const nonce = strictBase64url(env.nonce);
   const ct = strictBase64url(env.ct);
   if (!nonce || !ct || nonce.length !== 12 || ct.length < 16) return { kind: 'invalid' };
@@ -217,7 +233,7 @@ export function openEntryResult(provider: CacheKeyProvider, namespace: string, s
   if (!key) return { kind: 'unknown-kid' };
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, nonce);
-    decipher.setAAD(cacheAad(namespace, slot, env.kid));
+    decipher.setAAD(cacheAad(namespace, slot, env.kid, meta));
     decipher.setAuthTag(ct.subarray(ct.length - 16));
     return { kind: 'ok', plain: Buffer.concat([decipher.update(ct.subarray(0, ct.length - 16)), decipher.final()]) };
   } catch {
@@ -226,9 +242,14 @@ export function openEntryResult(provider: CacheKeyProvider, namespace: string, s
 }
 
 /** Opens an entry, or answers undefined when it is not one, names an unknown key, or does not authenticate. */
-export function openEntry(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown): Buffer | undefined {
-  const result = openEntryResult(provider, namespace, slot, envelope);
+export function openEntry(provider: CacheKeyProvider, namespace: string, slot: string, envelope: unknown, meta?: readonly string[]): Buffer | undefined {
+  const result = openEntryResult(provider, namespace, slot, envelope, meta);
   return result.kind === 'ok' ? result.plain : undefined;
+}
+
+/** The clear metadata of a cache entry bound into its seal: its `grantedAt`, then its tags. */
+function boundMeta(grantedAt: number | undefined, tags: readonly string[] | undefined): string[] {
+  return [grantedAt === undefined ? '' : String(grantedAt), ...(tags ?? [])];
 }
 
 /** Lifetimes, in milliseconds. `0` turns that one off. */
@@ -425,7 +446,7 @@ export class SealedMemoryCache<T> {
 
   /** The value, or why there is none: `bad` may be deleted, `miss` (unknown key id) is kept. A provider error throws. */
   #open(slot: string, entry: StoredEntry): { value: T } | 'bad' | 'miss' {
-    const opened = openEntryResult(this.#provider, this.#namespace, slot, entry.envelope);
+    const opened = openEntryResult(this.#provider, this.#namespace, slot, entry.envelope, boundMeta(entry.grantedAt, entry.tags));
     if (opened.kind === 'invalid') return 'bad';
     if (opened.kind !== 'ok') return 'miss';
     try {
@@ -472,7 +493,9 @@ export class SealedMemoryCache<T> {
 
   #write(slot: string, value: T, before: StoredEntry | undefined, expiresAt: number | undefined, tags: string[] | undefined, grantedAt: number | undefined): CacheVersion {
     const plain = Buffer.from(JSON.stringify(value), 'utf8');
-    const envelope = sealEntry(this.#provider, this.#namespace, slot, plain);
+    // The tags and grantedAt deleteTagged reads without opening are bound into the seal: a store
+    // writer who changes either leaves an entry that no longer opens.
+    const envelope = sealEntry(this.#provider, this.#namespace, slot, plain, boundMeta(grantedAt, tags?.length ? tags : undefined));
     plain.fill(0);
     const now = this.#now();
     const live = before && !this.#ended(before, now) ? before : undefined;
