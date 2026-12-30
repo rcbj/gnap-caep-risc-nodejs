@@ -365,7 +365,9 @@ export class SignalsReceiver {
     // Tracked again (a refresh of the same sign-in): it keeps the time it was first tracked.
     this.#trackedAt.set(session.localId, replacedAt ?? (this.#options.now ?? Date.now)());
     try {
-      await this.#index.add(session);
+      // An email is matched only when verified: an index is given one only then.
+      const { email: _email, ...unmailed } = session;
+      await this.#index.add(session.emailVerified === true ? session : unmailed);
     } catch (err) {
       if (this.#tracked.get(session.localId) === session) {
         if (replaced) {
@@ -922,9 +924,27 @@ export class SignalsReceiver {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
     if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession, notAfter);
     if (subject.person) return this.#index.byPerson(subject.person, notAfter);
-    if (subject.email) return this.#index.byEmail(subject.email, notAfter);
+    if (subject.email) return this.#byEmail(subject.email, notAfter);
     if (subject.idpSession) return this.#ownersOf(subject.idpSession, notAfter);
     return [];
+  }
+
+  /**
+   * The index's answer by email, without any session this receiver tracked whose email was not
+   * verified: an email is matched only when verified. A session another process tracked is kept, as
+   * the index answers it.
+   */
+  async #byEmail(email: string, notAfter?: number): Promise<string[]> {
+    const verifiedOnly = (ids: string[]): string[] => ids.filter((id) => {
+      const one = this.#tracked.get(id);
+      return !one || one.emailVerified === true;
+    });
+    try {
+      return verifiedOnly(await this.#index.byEmail(email, notAfter));
+    } catch (err) {
+      if (err instanceof SessionLookupMiss) throw new SessionLookupMiss(verifiedOnly(err.found), err.unreadable);
+      throw err;
+    }
   }
 
   /**
@@ -951,7 +971,7 @@ export class SignalsReceiver {
     await collect(() => index.byIdpSession(idpSession, notAfter));
     for (const owner of this.#ownersTracked([...out])) {
       if (owner.person) await collect(() => index.byPerson(owner.person!, notAfter));
-      else if (owner.email) await collect(() => index.byEmail(owner.email!, notAfter));
+      else if (owner.email) await collect(() => this.#byEmail(owner.email!, notAfter));
     }
     if (miss) throw new SessionLookupMiss([...out], [...unreadable.values()]);
     return [...out];

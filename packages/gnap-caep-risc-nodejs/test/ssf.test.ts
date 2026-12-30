@@ -1055,6 +1055,30 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.deepEqual(ended.flat().sort(), ['L-vf1', 'L-vm1', 'L-vt1'], 'each ended by its sub, and the verified one by its email');
   });
 
+  it('an application index with no cacheKeyProvider is given an email only when verified, and an unverified session is not ended by email', async () => {
+    const added: Array<{ localId: string; email?: string | undefined }> = [];
+    const app = {
+      add: (one: { localId: string; email?: string | undefined }) => { added.push({ localId: one.localId, ...('email' in one ? { email: one.email } : {}) }); },
+      remove() {}, byPerson: () => [], byIdpSession: () => [],
+      // An answer that still names the unverified session, as an index with older rows might.
+      byEmail: () => ['L-wu1', 'L-wv1'],
+    };
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: app, pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids].sort()); },
+    });
+    await receiver.track({ localId: 'L-wu1', person: 'urn:uuid:wu', email: 'shared@example.com', idpSession: 'IDP-WU1' });
+    await receiver.track({ localId: 'L-wv1', person: 'urn:uuid:wv', email: 'shared@example.com', emailVerified: true, idpSession: 'IDP-WV1' });
+    assert.deepEqual(added, [{ localId: 'L-wu1' }, { localId: 'L-wv1', email: 'shared@example.com' }], 'the unverified session is not added under its email');
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'shared@example.com' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended, [['L-wv1']], 'only the verified session is ended by the email');
+  });
+
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
     let failing = true;
     const rows = new MemorySessionIndex();
