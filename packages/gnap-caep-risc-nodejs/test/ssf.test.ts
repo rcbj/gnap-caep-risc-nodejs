@@ -505,6 +505,101 @@ describe('the receiver ends exactly the sessions an event names, through a share
     });
   }
 
+  /** An index over `rows` whose remove() fails for the ids `failing` names. */
+  function failingFor(rows: MemorySessionIndex, failing: Set<string>, removed: string[] = []) {
+    return {
+      add: (one: Parameters<MemorySessionIndex['add']>[0]) => rows.add(one),
+      remove: (id: string) => {
+        if (failing.has(id)) throw new Error('store down');
+        removed.push(id);
+        rows.remove(id);
+      },
+      byPerson: (p: string, notAfter?: number) => rows.byPerson(p, notAfter),
+      byEmail: (e: string, notAfter?: number) => rows.byEmail(e, notAfter),
+      byIdpSession: (i: string, notAfter?: number) => rows.byIdpSession(i, notAfter),
+    };
+  }
+
+  it('when one of two removals fails, onEndSessions is told exactly the session removed, and the redelivery only the other', async () => {
+    const rows = new MemorySessionIndex();
+    const failing = new Set(['L-w2']);
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing),
+      onEndSessions: (ids) => { ended.push([...ids]); }, pollIntervalMs: 60_000, log: quiet,
+    });
+    await receiver.track(session('L-w1', 'wendy', 'IDP-W1'));
+    await receiver.track(session('L-w2', 'wendy', 'IDP-W2'));
+    await receiver.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:wendy' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [['L-w1']], 'told the one that left the index, not the one still in it');
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'and the SET is left for redelivery');
+    failing.clear();
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended, [['L-w1'], ['L-w2']], 'the redelivery reports only the other');
+    assert.ok(stub.acked.includes(jti));
+  });
+
+  it('a removal pass goes past a row it cannot read: the readable one is removed in the same pass, and it raises once', async () => {
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const indexKey = randomBytes(32);
+    const indexA = new MemorySessionIndex({ cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', indexKey) });
+    const indexB = new MemorySessionIndex({ sharedWith: indexA, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', indexKey) });
+    indexA.add(session('L-x-unreadable', 'xena', 'IDP-X1'));
+    const lines: string[] = [];
+    const ended: string[][] = [];
+    const b = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: indexB, pollIntervalMs: 60_000,
+      onEndSessions: (ids) => { ended.push([...ids]); }, log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+    });
+    await b.track(session('L-x-readable', 'xena', 'IDP-X2'));
+    await b.start();
+    const jti = deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:xena' });
+    await b.pollOnce();
+    b.stop();
+    assert.deepEqual(ended, [['L-x-readable']]);
+    assert.equal(indexA.size, 1, 'only the row it could not read is left');
+    assert.equal(lines.length, 1, 'raised once');
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs));
+  });
+
+  it('a retry ends nothing newer than the SET\'s first failure, even when its iat is later', async () => {
+    let clock = Date.now();
+    const rows = new MemorySessionIndex({ now: () => clock });
+    const failing = new Set(['L-y-before']);
+    const removed: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing, removed),
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, retryWindowMs: 1_000, now: () => clock,
+    });
+    await receiver.track(session('L-y-before', 'yara', 'IDP-Y1'));
+    await receiver.start();
+    const failedAt = clock + 1_000;
+    const jti = randomUUID();
+    stub.queue.set(jti, jws({
+      iss: stub.url, aud: 'my-app', jti, iat: Math.floor(failedAt / 1000) + 300,
+      sub_id: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:yara' }, events: { [EVENT.accountDisabled]: { event_timestamp: 1 } },
+    }));
+    clock = failedAt;
+    await receiver.pollOnce();
+    clock += 5_000;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(jti in stub.errs, 'refused, and kept on the retry list');
+    clock = failedAt + 120_000;
+    await receiver.track(session('L-y-between', 'yara', 'IDP-Y2'));
+    failing.clear();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(removed, ['L-y-before']);
+    assert.deepEqual(rows.byPerson('urn:uuid:yara'), ['L-y-between'], 'a session after the failure and before the iat survives');
+  });
+
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
     let failing = true;
     const rows = new MemorySessionIndex();

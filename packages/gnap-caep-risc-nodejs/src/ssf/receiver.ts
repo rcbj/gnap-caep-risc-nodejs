@@ -600,7 +600,9 @@ export class SignalsReceiver {
     if (now - failing.at < (this.#options.retryWindowMs ?? RETRY_WINDOW_MS)) return;
     this.#failing.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: 'the signal could not be applied; it is retried by the receiver' };
-    for (const event of err.pending) this.#remember(event);
+    // A retry ends nothing newer than the SET's first failure, whatever its iat says (or when it has none).
+    const failedAt = Math.floor(failing.at / 1000);
+    for (const event of err.pending) this.#remember({ ...event, iat: Math.min(event.iat ?? failedAt, failedAt) });
   }
 
   #remember(event: PendingEvent): void {
@@ -706,7 +708,9 @@ export class SignalsReceiver {
     const ends = ending && sessions.length > 0;
     const event: SignalEvent = { type, payload: body, subject, jti, sessions, ended: ends, iat: item.iat, txn: item.txn };
     if (ends) {
+      // Every session that can be removed is, past any that cannot; the failure is raised once, at the end.
       const gone: TrackedSession[] = [];
+      const removed: string[] = [];
       for (const id of sessions) {
         try {
           await this.#store(`removing a session ended by ${type}`, () => this.#index.remove(id));
@@ -714,13 +718,18 @@ export class SignalsReceiver {
           missed ??= err as Redeliver;
           continue;
         }
+        removed.push(id);
         const one = this.#tracked.get(id);
         if (one) gone.push(one);
         this.#tracked.delete(id);
         this.#trackedAt.delete(id);
       }
+      // When something failed, the application is told exactly the sessions that left the index: a
+      // redelivery finds only the others, so these would never be reported again.
+      const told = missed ? removed : sessions;
+      if (missed) event.sessions = removed;
       try {
-        await this.#options.onEndSessions(sessions, event);
+        if (told.length) await this.#options.onEndSessions(told, event);
       } catch {
         this.#options.log.error('ssf: onEndSessions threw; the library ended the sessions in its own index and the signal is still acknowledged');
         event.ended = false;
