@@ -16,6 +16,11 @@ import {
 import { SealedMemoryCache, type StoredEntry } from '../src/cache.ts';
 import { startStub, stubConfig, together, type Stub } from './concurrency-stub.ts';
 
+/** Waits until the clock is in the next whole second, so two times compare as different seconds. */
+async function nextSecond(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 1001 - (Date.now() % 1000)));
+}
+
 function clientOf(stub: Stub, cache?: Parameters<typeof GnapClient.create>[1]): GnapClient {
   return GnapClient.create(GnapClient.resolve(stubConfig(stub), process.cwd()), cache);
 }
@@ -658,16 +663,49 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     assert.equal(cache.get('next-second')?.value, 'N');
   });
 
-  it('deleteTagged with a bound leaves an entry rewritten after it, such as a grant rotated again since the event', () => {
+  it('deleteTagged with a bound compares the time the writer named, not when the entry was written', () => {
     let now = 7_000_000_000_000;
     const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, now: () => now });
-    cache.set('kept', 'first', undefined, ['person']);
-    cache.set('old', 'O', undefined, ['person']);
+    cache.set('signed-in-before', 'first', undefined, ['person'], now);
     now += 10_000;
-    assert.ok(cache.compareAndSet('kept', cache.get('kept')?.version, 'second', undefined, ['person']));
+    assert.ok(cache.compareAndSet('signed-in-before', cache.get('signed-in-before')?.version, 'rotated', undefined, ['person'], 7_000_000_000_000));
+    cache.set('signed-in-after', 'A', undefined, ['person'], now);
     assert.equal(cache.deleteTagged('person', 7_000_000_005_000), 1);
-    assert.equal(cache.get('kept')?.value, 'second', 'written after the bound: left alone');
-    assert.equal(cache.get('old'), undefined);
+    assert.equal(cache.get('signed-in-before'), undefined, 'rewritten after the bound, granted before it: removed');
+    assert.equal(cache.get('signed-in-after')?.value, 'A');
+  });
+
+  it('forget() with a bound drops the kept rotation of a grant signed in before it, however late it was rotated, and keeps a later sign-in\'s', async () => {
+    const gnap = clientOf(stub);
+    const first = await signIn(stub, gnap, 'bound-rot');
+    const notAfter = Date.now();
+    await nextSecond();
+    const rotated = await gnap.ensureFresh({ ...first, expiresAt: Date.now() + 1000 });
+    const later = await signIn(stub, gnap, 'bound-rot');
+    const laterRotated = await gnap.ensureFresh({ ...later, expiresAt: Date.now() + 1000 });
+    gnap.forget({ person: 'bound-rot' }, EVENT.accountDisabled, notAfter);
+    const again = await gnap.ensureFresh({ ...first, expiresAt: Date.now() + 1000 }).catch((err: Error) => err);
+    assert.notEqual((again as Grant).accessToken, rotated.accessToken, 'the rotation kept for the earlier grant is not handed back');
+    const rotations = stub.counts.rotate;
+    const laterAgain = await gnap.ensureFresh({ ...later, expiresAt: Date.now() + 1000 });
+    assert.equal(laterAgain.accessToken, laterRotated.accessToken, 'the later sign-in keeps its rotation');
+    assert.equal(stub.counts.rotate, rotations);
+  });
+
+  it('forget() with a bound stops a rotation in flight of a grant signed in before it, and not one signed in after it', async () => {
+    const gnap = clientOf(stub);
+    const first = await signIn(stub, gnap, 'bound-flight');
+    const notAfter = Date.now();
+    const racing = gnap.ensureFresh({ ...first, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'bound-flight' }, EVENT.accountDisabled, notAfter);
+    await assert.rejects(racing, /ended while/);
+    await nextSecond();
+    const later = await signIn(stub, gnap, 'bound-flight');
+    const laterRacing = gnap.ensureFresh({ ...later, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'bound-flight' }, EVENT.accountDisabled, notAfter);
+    assert.ok((await laterRacing).accessToken);
   });
 
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {

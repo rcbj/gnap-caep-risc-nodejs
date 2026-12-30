@@ -337,8 +337,11 @@ export interface StoredEntry {
   /** HMAC slots of what may end the entry (a person, a revoked URI), for deletion without opening it. */
   tags?: string[];
   createdAt: number;
-  /** When the value was last written (a rewrite keeps `createdAt`), for {@link SealedMemoryCache.deleteTagged}'s bound. */
-  writtenAt?: number;
+  /**
+   * The time {@link SealedMemoryCache.deleteTagged}'s bound compares, epoch milliseconds, when the
+   * writer named one (a kept rotation: when its person signed in); otherwise `createdAt` is compared.
+   */
+  grantedAt?: number;
   lastUsedAt: number;
   /** When the value itself ends (a token's expiry), epoch milliseconds. */
   expiresAt?: number;
@@ -467,7 +470,7 @@ export class SealedMemoryCache<T> {
     return this.get(id) !== undefined;
   }
 
-  #write(slot: string, value: T, before: StoredEntry | undefined, expiresAt: number | undefined, tags: string[] | undefined): CacheVersion {
+  #write(slot: string, value: T, before: StoredEntry | undefined, expiresAt: number | undefined, tags: string[] | undefined, grantedAt: number | undefined): CacheVersion {
     const plain = Buffer.from(JSON.stringify(value), 'utf8');
     const envelope = sealEntry(this.#provider, this.#namespace, slot, plain);
     plain.fill(0);
@@ -481,7 +484,7 @@ export class SealedMemoryCache<T> {
       generation: live?.generation ?? randomBytes(8).toString('base64url'),
       version: (live?.version ?? 0) + 1,
       createdAt: live?.createdAt ?? now,
-      writtenAt: now,
+      ...(grantedAt !== undefined ? { grantedAt } : {}),
       lastUsedAt: now,
       ...(expiresAt !== undefined ? { expiresAt } : {}),
       ...(tags?.length ? { tags } : {}),
@@ -521,11 +524,12 @@ export class SealedMemoryCache<T> {
 
   /**
    * Writes `value` for `id` whatever is there. Answers the new version. `tags` are HMAC slots that
-   * {@link SealedMemoryCache.deleteTagged} can end the entry by without opening it.
+   * {@link SealedMemoryCache.deleteTagged} can end the entry by without opening it; `grantedAt` is
+   * the time its bound compares (default: when the entry was created).
    */
-  set(id: string, value: T, expiresAt?: number, tags?: string[]): CacheVersion {
+  set(id: string, value: T, expiresAt?: number, tags?: string[], grantedAt?: number): CacheVersion {
     const slot = this.slot(id);
-    return this.#write(slot, value, this.#map.get(slot), expiresAt, tags);
+    return this.#write(slot, value, this.#map.get(slot), expiresAt, tags, grantedAt);
   }
 
   /**
@@ -533,22 +537,22 @@ export class SealedMemoryCache<T> {
    * empty). Answers whether it wrote. A slot deleted in between is not written again, and a version
    * read before a delete does not match an entry created after it (its generation differs).
    */
-  compareAndSet(id: string, expectedVersion: CacheVersion | undefined, value: T, expiresAt?: number, tags?: string[]): boolean {
+  compareAndSet(id: string, expectedVersion: CacheVersion | undefined, value: T, expiresAt?: number, tags?: string[], grantedAt?: number): boolean {
     const slot = this.slot(id);
     const before = this.#map.get(slot);
     if (expectedVersion === undefined ? before !== undefined : !before || versionOf(before) !== expectedVersion) return false;
-    this.#write(slot, value, before, expiresAt, tags);
+    this.#write(slot, value, before, expiresAt, tags, grantedAt);
     return true;
   }
 
   /**
-   * Deletes every entry carrying `tag` (and, with `notAfter`, last written at or before it, in whole
-   * seconds: a value rewritten since is left alone), from the metadata alone.
+   * Deletes every entry carrying `tag` (and, with `notAfter`, only those whose `grantedAt`, or
+   * creation when it has none, is at or before it in whole seconds), from the metadata alone.
    */
   deleteTagged(tag: string, notAfter?: number): number {
     let count = 0;
     for (const [slot, entry] of this.#map) {
-      if (entry.tags?.includes(tag) && (notAfter === undefined || wholeSecond(entry.writtenAt ?? entry.createdAt) <= notAfter)) {
+      if (entry.tags?.includes(tag) && (notAfter === undefined || wholeSecond(entry.grantedAt ?? entry.createdAt) <= notAfter)) {
         this.#map.delete(slot);
         count += 1;
       }

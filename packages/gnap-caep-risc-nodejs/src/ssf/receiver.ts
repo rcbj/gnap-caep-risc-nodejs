@@ -606,7 +606,14 @@ export class SignalsReceiver {
   #deferred(jti: string, err: Redeliver): void {
     const now = (this.#options.now ?? Date.now)();
     const overdue = this.#overdue.get(jti);
-    const failing = this.#failing.get(jti) ?? overdue;
+    const window = this.#options.retryWindowMs ?? RETRY_WINDOW_MS;
+    // A SET issued longer ago than the window is past it whether or not this receiver saw it fail before.
+    const iat = err.pending.find((one) => one.iat !== undefined)?.iat;
+    const stale = iat !== undefined && now - iat * 1000 > window;
+    const failing = this.#failing.get(jti) ?? overdue ?? (stale ? { at: now, done: err.done } : undefined);
+    if (stale && !this.#failing.has(jti) && !overdue) {
+      this.#options.log.warn('ssf: a signal could not be applied to the session index; it is refused and retried by the receiver');
+    }
     if (!failing) {
       this.#options.log.warn('ssf: a signal could not be applied to the session index; it is left for redelivery and retried');
       this.#failing.set(jti, { at: now, done: err.done });
@@ -621,7 +628,7 @@ export class SignalsReceiver {
       return;
     }
     failing.done = err.done;
-    if (!overdue && now - failing.at < (this.#options.retryWindowMs ?? RETRY_WINDOW_MS)) return;
+    if (!overdue && !stale && now - failing.at < window) return;
     this.#failing.delete(jti);
     this.#overdue.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: 'the signal could not be applied; it is retried by the receiver' };

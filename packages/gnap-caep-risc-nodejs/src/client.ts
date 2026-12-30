@@ -8,7 +8,7 @@
 
 import { randomBytes } from 'node:crypto';
 import {
-  RandomCacheKeyProvider, redactTokens, SealedMemoryCache, slotKey,
+  RandomCacheKeyProvider, redactTokens, SealedMemoryCache, slotKey, wholeSecond,
   type CacheKeyProvider, type TokenCacheOptions,
 } from './cache.ts';
 import { discoverGrantServer, discoverOpenId, type GrantServerMetadata } from './discovery.ts';
@@ -77,6 +77,12 @@ export interface Grant {
   subject?: Person;
   /** The last path segment of the continuation URI, when there is one. */
   grantId?: string;
+  /**
+   * When the person signed in for this grant, epoch milliseconds; a rotation keeps it. A signal
+   * applied late ends a grant only when this is at or before the signal's bound, and treats a grant
+   * without it as signed in before.
+   */
+  grantedAt?: number;
 }
 
 /** An interaction the browser has been sent to finish. Kept in this process, named by `id`. */
@@ -167,8 +173,11 @@ export class GnapClient {
   readonly #revoked: string[] = [];
   /** How many times each slot is in {@link GnapClient.#revoked}, which keeps repeats as it always did. */
   readonly #revokedSet = new Map<string, number>();
-  /** People and provider sessions {@link GnapClient.forget} was told about, by slot, with the forget's sequence number. */
-  readonly #forgotten = new Map<string, number>();
+  /**
+   * People and provider sessions {@link GnapClient.forget} was told about, by slot: the forget's
+   * sequence number, and the latest sign-in it ends (`Infinity` when it had no bound).
+   */
+  readonly #forgotten = new Map<string, { seq: number; notAfter: number }>();
   #forgetSeq = 0;
   #pepReady: Promise<void> | undefined;
   #pepStartError: string | undefined;
@@ -421,7 +430,8 @@ export class GnapClient {
       running = this.#rotateNow(grant).then((next) => {
         // Revoked or ended while the request ran: its result is not kept, and not handed back.
         if (this.#ended(grant, startedAt)) throw new GnapError('validation', 'the grant ended while its token was rotated');
-        this.#rotated.compareAndSet(key, this.#rotated.get(key)?.version, next, next.expiresAt, this.#tagsOf(next));
+        // A grant from before this library kept a sign-in time is ended with its person's grants.
+        this.#rotated.compareAndSet(key, this.#rotated.get(key)?.version, next, next.expiresAt, this.#tagsOf(next), next.grantedAt ?? 0);
         return next;
       }, (err: unknown) => {
         // The handle was already spent: another call may have rotated it a moment ago. Read once more.
@@ -456,7 +466,7 @@ export class GnapClient {
     if (since === undefined || !subject) return false;
     for (const ref of this.#refsOf({ person: subject.sub, email: subject.email, idpSession: subject.sid })) {
       const at = this.#forgotten.get(ref);
-      if (at !== undefined && at > since) return true;
+      if (at !== undefined && at.seq > since && wholeSecond(grant.grantedAt ?? 0) <= at.notAfter) return true;
     }
     return false;
   }
@@ -476,22 +486,24 @@ export class GnapClient {
    * Only a CAEP session-revoked (`eventType`) is narrowed to the provider session it names; any other
    * event, or no `eventType`, matches the person by subject and email, and a provider session only
    * when the subject names nobody else. With `notAfter` (epoch milliseconds: an event applied again
-   * later) only the rotations kept at or before it, their time rounded down to whole seconds, are dropped, and a rotation started since is left
-   * alone, so a sign-in after the event keeps its grant.
+   * later) only the grants signed in at or before it, rounded down to whole seconds, are ended: their
+   * kept rotations are dropped and a rotation of theirs in flight is not kept, however recently they
+   * were rotated, while a sign-in after the event keeps its grant.
    */
   forget(subject: SubjectRef, eventType?: string, notAfter?: number): void {
     const narrowed = !!subject.idpSession && (eventType === EVENT.sessionRevoked || (!subject.person && !subject.email));
     const refs = narrowed
       ? this.#refsOf({ idpSession: subject.idpSession })
       : this.#refsOf({ person: subject.person, email: subject.email });
-    if (notAfter === undefined) {
-      const seq = ++this.#forgetSeq;
-      for (const ref of refs) {
-        this.#forgotten.delete(ref);
-        this.#forgotten.set(ref, seq);
-      }
-      while (this.#forgotten.size > FORGOTTEN_REMEMBERED) this.#forgotten.delete(this.#forgotten.keys().next().value!);
+    const seq = ++this.#forgetSeq;
+    const bound = notAfter ?? Infinity;
+    for (const ref of refs) {
+      // Two forgets while one rotation runs: the wider bound is kept, so neither is missed.
+      const before = this.#forgotten.get(ref);
+      this.#forgotten.delete(ref);
+      this.#forgotten.set(ref, { seq, notAfter: Math.max(before?.notAfter ?? -Infinity, bound) });
     }
+    while (this.#forgotten.size > FORGOTTEN_REMEMBERED) this.#forgotten.delete(this.#forgotten.keys().next().value!);
     // By the tags kept beside each entry: nothing is opened.
     for (const ref of refs) this.#rotated.deleteTagged(ref, notAfter);
   }
@@ -846,6 +858,8 @@ export class GnapClient {
       })
       : previous.previous?.subject;
     const expiresIn = typeof at.expires_in === 'number' ? at.expires_in : undefined;
+    // A rotation keeps the time its person signed in; anything else is a sign-in now.
+    const grantedAt = previous.previous ? previous.previous.grantedAt : Date.now();
     return redactedGrant({
       accessToken: at.value,
       bearer,
@@ -856,6 +870,7 @@ export class GnapClient {
       ...(this.#instanceId ? { instanceId: this.#instanceId } : {}),
       ...(subject ? { subject } : {}),
       ...(grantIdOf(cont?.uri) ? { grantId: grantIdOf(cont?.uri) } : {}),
+      ...(grantedAt !== undefined ? { grantedAt } : {}),
     });
   }
 

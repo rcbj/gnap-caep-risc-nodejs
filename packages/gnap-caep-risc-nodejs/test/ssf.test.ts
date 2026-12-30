@@ -639,10 +639,10 @@ describe('the receiver ends exactly the sessions an event names, through a share
     });
     for (const [i, id] of ids.entries()) await receiver.track(session(id, `bud-${i}`, `IDP-BUD-${i}`));
     await receiver.start();
-    for (let i = 0; i < ids.length; i += 1) deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:bud-${i}` });
+    const jtis = ids.map((_, i) => deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:bud-${i}` }));
+    // Each SET is older than the window of 0, so its first failure refuses it.
     await receiver.pollOnce();
-    await receiver.pollOnce();
-    assert.equal(stub.queue.size, 150, 'refused at this poll, sent with the next');
+    assert.ok(jtis.every((jti) => stub.queue.has(jti) && !(jti in stub.errs)), 'refused at this poll, sent with the next');
     attempts.length = 0;
     await receiver.pollOnce();
     assert.deepEqual(attempts, ids.slice(0, 100), 'one poll tries exactly the budget');
@@ -684,7 +684,7 @@ describe('the receiver ends exactly the sessions an event names, through a share
     const removed: string[] = [];
     const receiver = new SignalsReceiver({
       transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing, removed),
-      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, now: () => clock,
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, retryWindowMs: 0, now: () => clock,
     });
     await receiver.track(session('L-q1', 'quinn', 'IDP-Q1'));
     await receiver.start();
@@ -692,12 +692,41 @@ describe('the receiver ends exactly the sessions an event names, through a share
     clock += 10 * 60_000;
     await receiver.track(session('L-q1', 'quinn', 'IDP-Q1'));
     await receiver.pollOnce();
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(jti in stub.errs, 'refused, and kept on the retry list');
     failing.clear();
     await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(removed, ['L-q1'], 'tracked before the SET, refreshed after it: still ended by the retry');
+  });
+
+  it('a SET issued longer ago than the window is refused at its first failure and applied later from the retry list', async () => {
+    const start = Date.now();
+    let clock = start;
+    const rows = new MemorySessionIndex({ now: () => clock });
+    const failing = new Set(['L-o1']);
+    const removed: string[] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: failingFor(rows, failing, removed),
+      onEndSessions: () => undefined, pollIntervalMs: 60_000, log: quiet, now: () => clock,
+    });
+    await receiver.track(session('L-o1', 'otto', 'IDP-O1'));
+    await receiver.start();
+    clock = start + 30 * 60_000;
+    const jti = randomUUID();
+    stub.queue.set(jti, jws({
+      iss: stub.url, aud: 'my-app', jti, iat: Math.floor(start / 1000),
+      sub_id: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:otto' }, events: { [EVENT.accountDisabled]: { event_timestamp: 1 } },
+    }));
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    assert.ok(jti in stub.errs, 'refused with no window of its own, though this receiver never saw it before');
+    assert.deepEqual(removed, []);
+    failing.clear();
     await receiver.pollOnce();
     receiver.stop();
-    assert.ok(stub.acked.includes(jti));
-    assert.deepEqual(removed, ['L-q1'], 'tracked before the SET, refreshed after it: still ended');
+    assert.deepEqual(removed, ['L-o1'], 'applied from the retry list');
   });
 
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
