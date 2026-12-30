@@ -8,7 +8,7 @@
 
 import { randomBytes } from 'node:crypto';
 import {
-  RandomCacheKeyProvider, redactTokens, SealedMemoryCache, slotKey, wholeSecond,
+  DEFAULT_ABSOLUTE_LIFETIME, RandomCacheKeyProvider, redactTokens, SealedMemoryCache, slotKey, wholeSecond,
   type CacheKeyProvider, type TokenCacheOptions,
 } from './cache.ts';
 import { discoverGrantServer, discoverOpenId, type GrantServerMetadata } from './discovery.ts';
@@ -200,8 +200,12 @@ export class GnapClient {
   readonly #pushTokens: SealedMemoryCache<string> | undefined;
   #jwksLoading: Promise<Jwk[]> | undefined;
 
+  /** The absolute lifetime of this client's cache entries, in milliseconds (`0`: off). */
+  readonly absoluteLifetime: number;
+
   private constructor(config: ResolvedConfig, cache: TokenCacheOptions = {}) {
     this.config = config;
+    this.absoluteLifetime = cache.absoluteLifetime ?? DEFAULT_ABSOLUTE_LIFETIME;
     this.#cacheKey = cache.cacheKeyProvider ?? new RandomCacheKeyProvider();
     const lifetimes = {
       cacheKeyProvider: this.#cacheKey,

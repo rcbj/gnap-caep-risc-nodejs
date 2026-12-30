@@ -158,6 +158,18 @@ describe('token cache: the sealed memory store', () => {
     assert.equal(cache.get('untouched')?.value, 'U');
   });
 
+  it('keeps its own copy of an entry\'s tags: a caller that changes its array afterwards changes neither the entry nor its seal', () => {
+    const backing = new Map<string, StoredEntry>();
+    const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 0, absoluteLifetime: 0, backing });
+    const tags = ['person-tag'];
+    cache.set('kept', 'K', undefined, tags, 1_000_000);
+    tags.push('added-later');
+    tags[0] = 'changed';
+    assert.equal(cache.get('kept')?.value, 'K', 'still opens');
+    assert.deepEqual([...backing.values()][0]!.tags, ['person-tag']);
+    assert.equal(cache.deleteTagged('person-tag'), 1);
+  });
+
   it('checks the idle timeout and the absolute lifetime at read, and 0 turns either off', () => {
     let now = 1_000_000;
     const cache = new SealedMemoryCache<string>({ namespace: 't', max: 10, idleTimeout: 100_000, absoluteLifetime: 1_000_000, now: () => now });

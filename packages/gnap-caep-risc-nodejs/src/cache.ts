@@ -495,7 +495,9 @@ export class SealedMemoryCache<T> {
     const plain = Buffer.from(JSON.stringify(value), 'utf8');
     // The tags and grantedAt deleteTagged reads without opening are bound into the seal: a store
     // writer who changes either leaves an entry that no longer opens.
-    const envelope = sealEntry(this.#provider, this.#namespace, slot, plain, boundMeta(grantedAt, tags?.length ? tags : undefined));
+    // A copy: a caller that changes its array afterwards changes neither the entry nor what was sealed.
+    const stored = tags?.length ? [...tags] : undefined;
+    const envelope = sealEntry(this.#provider, this.#namespace, slot, plain, boundMeta(grantedAt, stored));
     plain.fill(0);
     const now = this.#now();
     const live = before && !this.#ended(before, now) ? before : undefined;
@@ -510,7 +512,7 @@ export class SealedMemoryCache<T> {
       ...(grantedAt !== undefined ? { grantedAt } : {}),
       lastUsedAt: now,
       ...(expiresAt !== undefined ? { expiresAt } : {}),
-      ...(tags?.length ? { tags } : {}),
+      ...(stored ? { tags: stored } : {}),
     };
     this.#map.set(slot, entry);
     const endsAt = this.#endsAt(entry);

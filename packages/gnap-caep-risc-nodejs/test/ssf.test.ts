@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, MemorySessionIndex, SessionLookupMiss, RandomCacheKeyProvider, SESSION_INDEX_EVICTED, SignalsReceiver, StaticCacheKeyProvider, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
+import { CREDENTIAL_ENDING_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, GnapError, HashedSessionIndex, MemorySessionIndex, SessionLookupMiss, RandomCacheKeyProvider, SESSION_INDEX_EVICTED, SignalsReceiver, StaticCacheKeyProvider, subjectOf, type SignalEvent, type SignedRequest } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -928,6 +928,55 @@ describe('the receiver ends exactly the sessions an event names, through a share
     receiver.stop();
     assert.deepEqual(writer.byPerson('urn:uuid:uvo'), ['L-uf2'], 'the captured row is removed by marker, the one made after the listing kept');
     assert.equal(counted.calls.byPerson, settled, 'and the retry settled');
+  });
+
+  it('a retry-list event past its deadline is dropped unapplied with one line per pass; one just inside it is applied', async () => {
+    const rows = new MemorySessionIndex();
+    const failing = new Set(['L-dl1']);
+    const removed: string[] = [];
+    const index = failingFor(rows, failing, removed);
+    let attempts = 0;
+    const counting = { ...index, remove: (id: string) => { attempts += 1; return index.remove(id); } };
+    const lines: string[] = [];
+    let clock = 0;
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), sessionIndex: counting, pollIntervalMs: 60_000,
+      onEndSessions: () => undefined, retryWindowMs: 0, now: () => clock,
+      client: { forget() {}, absoluteLifetime: 10_000 },
+      log: { info() {}, warn: (line: string) => { lines.push(line); }, error: (line: string) => { lines.push(line); } },
+    });
+    await receiver.track(session('L-dl1', 'dale', 'IDP-DL1'));
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:dale' });
+    clock = Date.now() + 1000;
+    const failedAt = clock;
+    await receiver.pollOnce();
+    // The deadline: the first failure, plus the window (0), the cache's lifetime and 60 seconds.
+    clock = failedAt + 10_000 + 60_000;
+    const before = attempts;
+    await receiver.pollOnce();
+    assert.equal(attempts, before + 1, 'just inside its deadline: applied again');
+    clock += 1;
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.equal(attempts, before + 1, 'past it: dropped, not applied');
+    assert.equal(lines.filter((line) => /past their deadline/.test(line)).length, 1, 'one line');
+    assert.ok(lines.every((line) => !line.includes('dale') && !line.includes('L-dl')));
+  });
+
+  it('the hashed wrapper forwards dropUnreadable to the index it wraps', async () => {
+    const calls: unknown[] = [];
+    const inner = {
+      add() {}, remove() {}, byPerson: () => [], byEmail: () => [], byIdpSession: () => [],
+      dropUnreadable: (row: unknown) => { calls.push(row); return true; },
+    };
+    const hashed = new HashedSessionIndex(inner, new RandomCacheKeyProvider());
+    const row = { slot: 'slot-1', marker: 'marker-1' };
+    assert.equal(await hashed.dropUnreadable(row), true);
+    assert.deepEqual(calls, [row]);
+    const without = new HashedSessionIndex({ add() {}, remove() {}, byPerson: () => [], byEmail: () => [], byIdpSession: () => [] }, new RandomCacheKeyProvider());
+    assert.equal(await without.dropUnreadable(row), false);
   });
 
   it('dropUnreadable removes a row only while it still carries the marker that was read', () => {

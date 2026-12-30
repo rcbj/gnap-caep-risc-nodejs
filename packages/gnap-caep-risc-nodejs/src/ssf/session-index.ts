@@ -48,6 +48,11 @@ export interface SessionIndex {
    * `undefined`, the receiver finds the owners among the sessions it tracked itself.
    */
   byOwnersOfIdpSession?(idpSession: string, notAfter?: number): string[] | Promise<string[]> | undefined;
+  /**
+   * Optional: removes a row a lookup reported it could not open ({@link SessionLookupMiss.unreadable}),
+   * only while it still carries that sign-in marker. Answers whether it removed it.
+   */
+  dropUnreadable?(row: UnreadableRow): boolean | Promise<boolean>;
 }
 
 export interface MemorySessionIndexOptions {
@@ -401,6 +406,11 @@ export class HashedSessionIndex implements SessionIndex {
 
   byIdpSession(idpSession: string, notAfter?: number): string[] | Promise<string[]> {
     return this.#inner.byIdpSession(this.#slot('sid', idpSession), notAfter);
+  }
+
+  /** The inner index's; `false` when it has none. The row's slot is the inner index's own. */
+  dropUnreadable(row: UnreadableRow): boolean | Promise<boolean> {
+    return this.#inner.dropUnreadable ? this.#inner.dropUnreadable(row) : false;
   }
 
   /** The inner index's, when it has one; otherwise `undefined`, and the receiver finds the owners itself. */

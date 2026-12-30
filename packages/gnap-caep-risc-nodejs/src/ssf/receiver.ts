@@ -48,6 +48,10 @@ const FAILURE_TRACK_SIZE = 10_000;
 const RETRY_BUDGET_ENTRIES = 100;
 /** ...or for this long, whichever comes first; the next poll goes on from the first one not tried. */
 const RETRY_BUDGET_MS = 2_000;
+/** The retry deadline's stand-in for the token cache's absolute lifetime when it is off. */
+const RETRY_LIFETIME_WHEN_OFF_MS = 30 * 24 * 60 * 60_000;
+/** Added to every retry deadline. */
+const RETRY_DEADLINE_SLACK_MS = 60_000;
 
 /** One event of a SET, as it is applied: on its delivery, and again from the retry list. */
 interface PendingEvent {
@@ -64,6 +68,11 @@ interface PendingEvent {
    * that does becomes the capture.
    */
   captured?: UnreadableRow[] | 'missing';
+  /**
+   * On the retry list only: when it is dropped unapplied, epoch milliseconds. The SET's first failure
+   * plus `retryWindowMs`, the token cache's absolute lifetime (30 days when that is off) and 60 seconds.
+   */
+  deadline?: number;
 }
 
 /** A SET waiting for redelivery: when it first failed, the event types applied, and the rows each event could not open then. */
@@ -151,7 +160,11 @@ export interface SignalsReceiverOptions {
    * person (or provider session) it names is not handed a new token afterwards. Pass the client
    * whose grants the tracked sessions hold.
    */
-  client?: { forget(subject: SubjectRef, eventType?: string, notAfter?: number): void };
+  client?: {
+    forget(subject: SubjectRef, eventType?: string, notAfter?: number): void;
+    /** The token cache's absolute lifetime, in milliseconds (`0`: off); bounds how long a signal is retried. */
+    readonly absoluteLifetime?: number;
+  };
   /** A description of the stream, shown at the transmitter. */
   description?: string;
   /** How long to wait between polls when nothing was waiting, in milliseconds. Default 5000. */
@@ -658,8 +671,13 @@ export class SignalsReceiver {
     this.#errs[jti] = { err: 'invalid_request', description: 'the signal could not be applied; it is retried by the receiver' };
     // A retry ends nothing newer than the SET's first failure, whatever its iat says (or when it has none).
     const failedAt = Math.floor(failing.at / 1000);
+    // Past the token cache's absolute lifetime nothing the event could end is still held.
+    const lifetime = this.#options.client?.absoluteLifetime || RETRY_LIFETIME_WHEN_OFF_MS;
+    const deadline = failing.at + window + lifetime + RETRY_DEADLINE_SLACK_MS;
     for (const event of err.pending) {
-      this.#remember({ ...event, iat: Math.min(event.iat ?? failedAt, failedAt), captured: failing.captured.get(event.type) ?? 'missing' });
+      this.#remember({
+        ...event, iat: Math.min(event.iat ?? failedAt, failedAt), captured: failing.captured.get(event.type) ?? 'missing', deadline,
+      });
     }
   }
 
@@ -682,6 +700,12 @@ export class SignalsReceiver {
   async #retryEvents(): Promise<void> {
     const now = this.#options.now ?? Date.now;
     const started = now();
+    // Past its deadline an event is dropped, not applied: one line per pass that drops any.
+    const live = this.#retryList.filter((one) => one.deadline === undefined || one.deadline >= started);
+    if (live.length !== this.#retryList.length) {
+      this.#retryList.splice(0, this.#retryList.length, ...live);
+      this.#options.log.error('ssf: signals on the retry list past their deadline were dropped unapplied');
+    }
     const count = this.#retryList.length;
     for (let tried = 0; tried < count; tried += 1) {
       if (tried >= RETRY_BUDGET_ENTRIES || now() - started >= RETRY_BUDGET_MS) {
@@ -788,7 +812,8 @@ export class SignalsReceiver {
       if (!miss) throw err;
       sessions = miss.found;
       state.listed = miss.unreadable;
-      const drop = (this.#index as { dropUnreadable?: (row: UnreadableRow) => boolean }).dropUnreadable?.bind(this.#index);
+      const index = this.#index;
+      const drop = index.dropUnreadable ? (row: UnreadableRow) => index.dropUnreadable!(row) : undefined;
       if (item.captured === 'missing') {
         // A retry whose capture was missing: this first listing becomes the capture, and the rows it
         // could not open are removed by marker at a later retry, not now.
@@ -801,7 +826,7 @@ export class SignalsReceiver {
         // or a row it did not capture) is kept, and does not hold the event back.
         const captured = new Set(item.captured.map((one) => `${one.slot}\u0000${one.marker}`));
         for (const one of miss.unreadable) {
-          if (captured.has(`${one.slot}\u0000${one.marker}`)) drop(one);
+          if (captured.has(`${one.slot}\u0000${one.marker}`)) await drop(one);
         }
       } else {
         missed = err as Redeliver;
