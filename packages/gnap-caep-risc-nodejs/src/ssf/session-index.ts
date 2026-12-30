@@ -12,8 +12,13 @@ export interface TrackedSession {
   localId: string;
   /** The person's subject (`sub`). */
   person?: string | undefined;
-  /** The person's email, for an event whose subject is an `email`. Compared without case. */
+  /**
+   * The person's email, for an event whose subject is an `email`. Compared without case, and indexed
+   * and matched only with `emailVerified`.
+   */
   email?: string | undefined;
+  /** True only when the provider said `email_verified: true`. An email is matched only when verified. */
+  emailVerified?: boolean | undefined;
   /** The provider's session id: the ID token `sid`. */
   idpSession?: string | undefined;
   /** When the application's session ends anyway; the index forgets it then. */
@@ -240,7 +245,8 @@ export class MemorySessionIndex implements SessionIndex {
     const slot = this.#slot('local', session.localId);
     // Sealed first: a key provider that fails then leaves every row, the old one of this session too, as it was.
     const envelope = sealEntry(this.#key, NAMESPACE, slot, Buffer.from(session.localId, 'utf8'));
-    const email = session.email?.toLowerCase();
+    // An email is matched only when verified.
+    const email = session.emailVerified === true ? session.email?.toLowerCase() : undefined;
     const person = session.person ? this.#slot('person', session.person) : undefined;
     const mail = email ? this.#slot('email', email) : undefined;
     const sid = session.idpSession ? this.#slot('sid', session.idpSession) : undefined;
@@ -370,11 +376,12 @@ export class HashedSessionIndex implements SessionIndex {
   }
 
   add(session: TrackedSession): void | Promise<void> {
-    const email = session.email?.toLowerCase();
+    // An email is matched only when verified.
+    const email = session.emailVerified === true ? session.email?.toLowerCase() : undefined;
     return this.#inner.add({
       localId: session.localId,
       ...(session.person ? { person: this.#slot('person', session.person) } : {}),
-      ...(email ? { email: this.#slot('email', email) } : {}),
+      ...(email ? { email: this.#slot('email', email), emailVerified: true } : {}),
       ...(session.idpSession ? { idpSession: this.#slot('sid', session.idpSession) } : {}),
       ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     });
@@ -403,11 +410,12 @@ export class HashedSessionIndex implements SessionIndex {
 }
 
 /** What a GNAP subject says about the session, for the index. */
-export function trackedFromPerson(localId: string, person: { sub: string; email?: string | undefined; sid?: string | undefined }, expiresAt?: Date): TrackedSession {
+export function trackedFromPerson(localId: string, person: { sub: string; email?: string | undefined; emailVerified?: boolean | undefined; sid?: string | undefined }, expiresAt?: Date): TrackedSession {
   return {
     localId,
     person: person.sub,
     ...(person.email ? { email: person.email } : {}),
+    ...(person.email && person.emailVerified === true ? { emailVerified: true } : {}),
     ...(person.sid ? { idpSession: person.sid } : {}),
     ...(expiresAt ? { expiresAt } : {}),
   };

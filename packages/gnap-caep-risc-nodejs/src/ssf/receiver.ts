@@ -933,7 +933,7 @@ export class SignalsReceiver {
     const out: SubjectRef[] = [];
     for (const id of ids) {
       const one = this.#tracked.get(id);
-      const owner: SubjectRef | undefined = one?.person ? { person: one.person } : one?.email ? { email: one.email } : undefined;
+      const owner: SubjectRef | undefined = one?.person ? { person: one.person } : one?.email && one.emailVerified === true ? { email: one.email } : undefined;
       if (!owner) continue;
       const key = JSON.stringify(owner);
       if (seen.has(key)) continue;
@@ -973,7 +973,7 @@ export class SignalsReceiver {
       if (!iss) return undefined;
       return { format: 'iss_sub', iss, sub: session.person };
     }
-    if (session.email) return { format: 'email', email: session.email.toLowerCase() };
+    if (session.email && session.emailVerified === true) return { format: 'email', email: session.email.toLowerCase() };
     return undefined;
   }
 

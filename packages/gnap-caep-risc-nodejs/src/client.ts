@@ -43,6 +43,11 @@ const SPENT_HANDLE = ['invalid_rotation', 'invalid_continuation'];
 /** The query parameter of a push finish URI that names its pending grant (`pushFinishToken`). */
 export const PUSH_FINISH_PARAM = 'gnap_finish';
 
+/** A person's email when it was verified; an email is matched only when verified. */
+function verifiedEmail(person: Person): string | undefined {
+  return person.emailVerified === true ? person.email : undefined;
+}
+
 /** `uri` with one more query parameter. */
 function withQuery(uri: string, name: string, value: string): string {
   const url = new URL(uri);
@@ -470,7 +475,7 @@ export class GnapClient {
     if (grant.continue && this.#revokedSet.has(slotKey(this.#cacheKey, `revoked\u0000${grant.continue.uri}`))) return true;
     const subject = grant.subject;
     if (since === undefined || !subject) return false;
-    for (const ref of this.#refsOf({ person: subject.sub, email: subject.email, idpSession: subject.sid })) {
+    for (const ref of this.#refsOf({ person: subject.sub, email: verifiedEmail(subject), idpSession: subject.sid })) {
       const signedIn = wholeSecond(grant.grantedAt ?? 0);
       for (const at of this.#forgotten.get(ref) ?? []) {
         if (at.seq > since && signedIn <= at.notAfter) return true;
@@ -525,7 +530,7 @@ export class GnapClient {
   #tagsOf(grant: Grant): string[] {
     const subject = grant.subject;
     return [
-      ...(subject ? this.#refsOf({ person: subject.sub, email: subject.email, idpSession: subject.sid }) : []),
+      ...(subject ? this.#refsOf({ person: subject.sub, email: verifiedEmail(subject), idpSession: subject.sid }) : []),
       ...(grant.continue ? [slotKey(this.#cacheKey, `revoked\u0000${grant.continue.uri}`)] : []),
     ];
   }

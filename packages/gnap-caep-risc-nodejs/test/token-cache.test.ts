@@ -404,7 +404,7 @@ describe('token cache: the sealed memory store', () => {
 
 describe('token cache: the session index', () => {
   const s = (localId: string, person: string, sid?: string): TrackedSession => ({
-    localId, person, email: `${person.toUpperCase()}@Example.com`, ...(sid ? { idpSession: sid } : {}),
+    localId, person, email: `${person.toUpperCase()}@Example.com`, emailVerified: true, ...(sid ? { idpSession: sid } : {}),
   });
 
   it('keys no row by what it names, and finds by subject, email and provider session', () => {
@@ -748,6 +748,22 @@ describe('token cache: the client', { concurrency: 1 }, () => {
     gnap.forget({ person: 'bound-many' }, EVENT.accountDisabled, notAfter);
     for (let i = 0; i < 20; i += 1) gnap.forget({ person: 'bound-many' }, EVENT.accountDisabled, 0);
     await assert.rejects(racing, /ended while/, 'the bound that stops it survives every fold');
+  });
+
+  it('an email is matched only when verified: forget() by an unverified email leaves the grant, by its sub ends it', async () => {
+    const gnap = clientOf(stub);
+    const grant = await signIn(stub, gnap, 'unverified-mail');
+    assert.equal(grant.subject?.email, 'unverified-mail@example.test');
+    assert.notEqual(grant.subject?.emailVerified, true);
+    const racing = gnap.ensureFresh({ ...grant, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ email: 'unverified-mail@example.test' }, EVENT.accountDisabled);
+    assert.ok((await racing).accessToken, 'its rotation is kept');
+    const second = await signIn(stub, gnap, 'unverified-mail');
+    const again = gnap.ensureFresh({ ...second, expiresAt: Date.now() + 1000 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    gnap.forget({ person: 'unverified-mail' }, EVENT.accountDisabled);
+    await assert.rejects(again, /ended while/);
   });
 
   it('forget() narrows to a provider session for a session-revoked only; any other event names the person', async () => {

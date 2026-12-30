@@ -106,7 +106,7 @@ function deliver(stub: Stub, type: string, subId: object, extra: object = {}, op
 }
 
 const session = (localId: string, person: string, sid: string) => ({
-  localId, person: `urn:uuid:${person}`, email: `${person}@example.com`, idpSession: sid,
+  localId, person: `urn:uuid:${person}`, email: `${person}@example.com`, emailVerified: true, idpSession: sid,
 });
 
 describe('the Shared Signals receiver', { concurrency: 1 }, () => {
@@ -948,6 +948,29 @@ describe('the receiver ends exactly the sessions an event names, through a share
     assert.equal(own.size, 1);
     assert.equal(own.dropUnreadable(missOf().unreadable[0]!), true);
     assert.equal(own.size, 0);
+  });
+
+  it('an email is matched only when verified: an email event ends only a session whose email_verified was true', async () => {
+    const ended: string[][] = [];
+    const receiver = new SignalsReceiver({
+      transmitter: stub.url, headers: () => ({ authorization: 'GNAP app-token' }), pollIntervalMs: 60_000, log: quiet,
+      onEndSessions: (ids) => { ended.push([...ids].sort()); },
+    });
+    await receiver.track({ localId: 'L-vm1', person: 'urn:uuid:vim', email: 'vim@example.com', idpSession: 'IDP-VM1' });
+    await receiver.track({ localId: 'L-vf1', person: 'urn:uuid:vif', email: 'vif@example.com', emailVerified: false, idpSession: 'IDP-VF1' });
+    await receiver.track({ localId: 'L-vt1', person: 'urn:uuid:vit', email: 'vit@example.com', emailVerified: true, idpSession: 'IDP-VT1' });
+    await receiver.start();
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'vim@example.com' });
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'vif@example.com' });
+    await receiver.pollOnce();
+    assert.deepEqual(ended, [], 'a missing or false email_verified: not ended by its email');
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:vim' });
+    deliver(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:vif' });
+    deliver(stub, EVENT.accountDisabled, { format: 'email', email: 'VIT@example.com' });
+    await receiver.pollOnce();
+    await receiver.pollOnce();
+    receiver.stop();
+    assert.deepEqual(ended.flat().sort(), ['L-vf1', 'L-vm1', 'L-vt1'], 'each ended by its sub, and the verified one by its email');
   });
 
   it('a SET delivered again after one of its events failed does not run the events already applied', async () => {
